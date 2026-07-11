@@ -15,6 +15,70 @@ or map data lazily from an external process.
 - `DirectBlock`: does not transfer a userfaultfd. The caller requests ranges
   with `fetch` or `probe` and consumes returned fds directly.
 
+## Usage
+
+### Service-managed userfaultfd faults
+
+`UffdBlock` is used when the service should participate in userfaultfd fault
+handling. The caller creates and registers the userfaultfd, then sends it to the
+service during handshake.
+
+```rust,ignore
+use ondemand_block::{FaultPolicy, UffdBlock, VmaRegion};
+
+let mut block = UffdBlock::new("/run/ondemand-block.sock")?;
+
+// Optional: query the flattened block device size before handing the socket to
+// an event loop.
+let stat = block.stat()?;
+
+// Caller-created userfaultfd and registered VMA layout.
+let uffd = create_and_register_userfaultfd(&guest_memory)?;
+let regions = vec![VmaRegion {
+    virt_addr,
+    size,
+    offset: 0,
+    fault_size: 4096,
+    prot,
+    flags,
+}];
+
+block.handshake(uffd, regions, FaultPolicy::Zerocopy, false)?;
+
+// In zerocopy mode, poll block.sock_fd() and handle range responses when the
+// socket becomes readable.
+while wait_for_readable(block.sock_fd())? {
+    block.handle_response()?;
+}
+```
+
+In `FaultPolicy::Copy` mode, the service resolves faults directly and the
+client does not need to call `handle_response()`.
+
+### Caller-managed range fetching
+
+`DirectBlock` is used when the caller wants to resolve reads itself, for example
+from its own userfaultfd handler or from a block device request path.
+
+```rust,ignore
+use ondemand_block::DirectBlock;
+
+let block = DirectBlock::new("/run/ondemand-block.sock")?;
+let stat = block.stat()?;
+
+block.fetch_each(offset, len, |ranges, fds| {
+    for (range, fd) in ranges.iter().zip(fds.iter()) {
+        // Read from `fd` at `range.blob_offset`, or mmap the returned fd-backed
+        // range into the caller-managed address space.
+        consume_range(range, fd)?;
+    }
+    Ok(())
+})?;
+```
+
+`probe_each()` has the same batching behavior as `fetch_each()`, but only
+returns ranges that are already locally available.
+
 ## Status
 
 Experimental. The existing request semantics are intended to remain stable, but
