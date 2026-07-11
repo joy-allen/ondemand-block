@@ -1,0 +1,14 @@
+[package]
+name = "ondemand-block"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight client helpers for an on-demand block service"
+repository = "https://github.com/joy-allen/ondemand-block"
+readme = "README.md"
+keywords = ["userfaultfd", "vm", "block", "scm-rights"]
+categories = ["os::linux-apis", "filesystem"]
+
+[dependencies]
+libc = "0.2"
+sendfd = "0.4"
