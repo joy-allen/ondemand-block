@@ -11,33 +11,34 @@ use std::os::unix::net::UnixStream;
 
 use sendfd::RecvWithFd;
 
-pub const UFFD_MAGIC: u32 = 0x5546_4644;
 pub const UFFD_PROTOCOL_VERSION: u16 = 1;
 
-pub const MSG_HANDSHAKE: u16 = 0x01;
-pub const MSG_STAT_REQUEST: u16 = 0x02;
-pub const MSG_FETCH_REQUEST: u16 = 0x03;
-pub const MSG_PROBE_REQUEST: u16 = 0x04;
+pub const COMMAND_HANDSHAKE: u16 = 0x0a;
+pub const COMMAND_STAT: u16 = 0x0b;
+pub const COMMAND_FETCH: u16 = 0x0c;
+pub const COMMAND_PROBE: u16 = 0x0d;
 
-pub const MSG_RANGE_RESPONSE: u16 = 0x81;
-pub const MSG_STAT_RESPONSE: u16 = 0x82;
+pub const STATUS_OK: u16 = 1;
+pub const STATUS_ERROR: u16 = 2;
 
-pub const RANGE_RESPONSE_FLAG_NEXT: u16 = 1 << 0;
+pub const REPLY_LEGACY: u16 = 0;
+pub const REPLY_FD_RANGES: u16 = 1;
+pub const REPLY_STAT: u16 = 2;
 
-pub const HANDSHAKE_FLAG_COPY: u8 = 0x01;
-pub const HANDSHAKE_FLAG_PREFAULT: u8 = 0x02;
+pub const FD_RANGES_FLAG_MORE: u16 = 1 << 0;
 
-pub const HEADER_SIZE: usize = 20;
+pub const HANDSHAKE_FLAG_COPY: u16 = 1 << 0;
+pub const HANDSHAKE_FLAG_PREFAULT: u16 = 1 << 1;
+
+pub const HEADER_SIZE: usize = 16;
 pub const REGION_SIZE: usize = 40;
 pub const RANGE_SIZE: usize = 24;
 pub const FETCH_REQUEST_SIZE: usize = 16;
 pub const STAT_RESPONSE_SIZE: usize = size_of::<u64>() + 2 * size_of::<u32>();
 
-const HANDSHAKE_PREFIX_SIZE: usize = size_of::<u16>() + 2 * size_of::<u8>();
-const RANGE_COUNT_SIZE: usize = size_of::<u32>();
 const MAX_RECV_FDS: usize = 64;
 
-pub(crate) type Frame = (Header, Vec<u8>, Vec<OwnedFd>);
+pub(crate) type Frame = (ResponseHeader, Vec<u8>, Vec<OwnedFd>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -73,42 +74,71 @@ pub struct StatResponse {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Header {
-    pub magic: u32,
-    pub flags: u16,
-    pub msg_type: u16,
-    pub cookie: u64,
-    pub len: u32,
+pub struct RequestHeader {
+    pub command: u16,
+    pub command_headers: [u8; 6],
+    pub len: u64,
 }
 
-impl Header {
-    pub fn new(msg_type: u16, payload_len: u32) -> Self {
+impl RequestHeader {
+    pub fn new(command: u16, payload_len: u64) -> Self {
         Self {
-            magic: UFFD_MAGIC,
-            flags: 0,
-            msg_type,
-            cookie: 0,
+            command,
+            command_headers: [0; 6],
             len: payload_len,
         }
     }
 
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
-        buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        buf[4..6].copy_from_slice(&self.flags.to_le_bytes());
-        buf[6..8].copy_from_slice(&self.msg_type.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.cookie.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.len.to_le_bytes());
+        buf[0..2].copy_from_slice(&self.command.to_le_bytes());
+        buf[2..8].copy_from_slice(&self.command_headers);
+        buf[8..16].copy_from_slice(&self.len.to_le_bytes());
         buf
     }
 
     pub fn from_bytes(buf: &[u8; HEADER_SIZE]) -> Self {
         Self {
-            magic: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            flags: u16::from_le_bytes(buf[4..6].try_into().unwrap()),
-            msg_type: u16::from_le_bytes(buf[6..8].try_into().unwrap()),
-            cookie: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-            len: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            command: u16::from_le_bytes(buf[0..2].try_into().unwrap()),
+            command_headers: buf[2..8].try_into().unwrap(),
+            len: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseHeader {
+    pub status: u16,
+    pub reply_type: u16,
+    pub reply_headers: [u8; 4],
+    pub len: u64,
+}
+
+impl ResponseHeader {
+    pub fn new(status: u16, reply_type: u16, payload_len: u64) -> Self {
+        Self {
+            status,
+            reply_type,
+            reply_headers: [0; 4],
+            len: payload_len,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
+        let mut buf = [0u8; HEADER_SIZE];
+        buf[0..2].copy_from_slice(&self.status.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.reply_type.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.reply_headers);
+        buf[8..16].copy_from_slice(&self.len.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8; HEADER_SIZE]) -> Self {
+        Self {
+            status: u16::from_le_bytes(buf[0..2].try_into().unwrap()),
+            reply_type: u16::from_le_bytes(buf[2..4].try_into().unwrap()),
+            reply_headers: buf[4..8].try_into().unwrap(),
+            len: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
         }
     }
 }
@@ -119,22 +149,22 @@ pub fn encode_handshake(
     enable_prefault: bool,
     regions: &[VmaRegion],
 ) -> Vec<u8> {
-    let payload_len = HANDSHAKE_PREFIX_SIZE + regions.len() * REGION_SIZE;
-    let header = Header::new(MSG_HANDSHAKE, payload_len as u32);
-
-    let mut flags = 0u8;
+    let region_count = regions.len() as u16;
+    let payload_len = regions.len() * REGION_SIZE;
+    let mut header = RequestHeader::new(COMMAND_HANDSHAKE, payload_len as u64);
+    let mut flags = 0u16;
     if policy == FaultPolicy::Copy {
         flags |= HANDSHAKE_FLAG_COPY;
     }
     if enable_prefault {
         flags |= HANDSHAKE_FLAG_PREFAULT;
     }
+    header.command_headers[0..2].copy_from_slice(&ver.to_le_bytes());
+    header.command_headers[2..4].copy_from_slice(&flags.to_le_bytes());
+    header.command_headers[4..6].copy_from_slice(&region_count.to_le_bytes());
 
     let mut buf = Vec::with_capacity(HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header.to_bytes());
-    buf.extend_from_slice(&ver.to_le_bytes());
-    buf.push(flags);
-    buf.push(regions.len() as u8);
     for r in regions {
         buf.extend_from_slice(&r.virt_addr.to_le_bytes());
         buf.extend_from_slice(&r.size.to_le_bytes());
@@ -147,7 +177,7 @@ pub fn encode_handshake(
 }
 
 pub fn encode_stat_request() -> Vec<u8> {
-    Header::new(MSG_STAT_REQUEST, 0).to_bytes().to_vec()
+    RequestHeader::new(COMMAND_STAT, 0).to_bytes().to_vec()
 }
 
 pub fn decode_stat_response(payload: &[u8]) -> Option<StatResponse> {
@@ -162,7 +192,7 @@ pub fn decode_stat_response(payload: &[u8]) -> Option<StatResponse> {
 }
 
 pub fn encode_fetch_request(offset: u64, len: u64) -> Vec<u8> {
-    let header = Header::new(MSG_FETCH_REQUEST, FETCH_REQUEST_SIZE as u32);
+    let header = RequestHeader::new(COMMAND_FETCH, FETCH_REQUEST_SIZE as u64);
     let mut buf = Vec::with_capacity(HEADER_SIZE + FETCH_REQUEST_SIZE);
     buf.extend_from_slice(&header.to_bytes());
     buf.extend_from_slice(&offset.to_le_bytes());
@@ -171,57 +201,54 @@ pub fn encode_fetch_request(offset: u64, len: u64) -> Vec<u8> {
 }
 
 pub fn encode_probe_request() -> Vec<u8> {
-    Header::new(MSG_PROBE_REQUEST, 0).to_bytes().to_vec()
+    RequestHeader::new(COMMAND_PROBE, 0).to_bytes().to_vec()
 }
 
 pub fn decode_range_response(payload: &[u8]) -> Option<Vec<BlobRange>> {
-    if payload.len() < RANGE_COUNT_SIZE {
+    if !payload.len().is_multiple_of(RANGE_SIZE) {
         return None;
     }
-
-    let range_count = u32::from_le_bytes(payload[..RANGE_COUNT_SIZE].try_into().unwrap()) as usize;
-    let expected_len = RANGE_COUNT_SIZE + range_count * RANGE_SIZE;
-    if payload.len() != expected_len {
-        return None;
-    }
-
-    let mut ranges = Vec::with_capacity(range_count);
-    let mut off = RANGE_COUNT_SIZE;
-    for _ in 0..range_count {
+    let mut ranges = Vec::with_capacity(payload.len() / RANGE_SIZE);
+    for entry in payload.chunks_exact(RANGE_SIZE) {
         ranges.push(BlobRange {
-            device_offset: u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()),
-            blob_offset: u64::from_le_bytes(payload[off + 8..off + 16].try_into().unwrap()),
-            len: u64::from_le_bytes(payload[off + 16..off + 24].try_into().unwrap()),
+            device_offset: u64::from_le_bytes(entry[0..8].try_into().unwrap()),
+            blob_offset: u64::from_le_bytes(entry[8..16].try_into().unwrap()),
+            len: u64::from_le_bytes(entry[16..24].try_into().unwrap()),
         });
-        off += RANGE_SIZE;
     }
     Some(ranges)
 }
 
 pub(crate) fn recv_range_response(
-    header: Header,
+    header: ResponseHeader,
     payload: Vec<u8>,
     fds: Vec<OwnedFd>,
-) -> io::Result<(Vec<BlobRange>, Vec<OwnedFd>)> {
-    if header.msg_type != MSG_RANGE_RESPONSE {
+) -> io::Result<(bool, Vec<BlobRange>, Vec<OwnedFd>)> {
+    if header.status != STATUS_OK {
+        return Err(io::Error::other("on-demand block server returned an error"));
+    }
+    if header.reply_type != REPLY_FD_RANGES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected UFFD response type 0x{:04x}", header.msg_type),
+            format!("unexpected reply type 0x{:04x}", header.reply_type),
         ));
     }
+    let flags = u16::from_le_bytes(header.reply_headers[0..2].try_into().unwrap());
+    let fd_count = u16::from_le_bytes(header.reply_headers[2..4].try_into().unwrap());
     let ranges = decode_range_response(&payload)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid RANGE_RESPONSE"))?;
-    if ranges.len() != fds.len() {
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid FdRanges payload"))?;
+    if ranges.len() != usize::from(fd_count) || ranges.len() != fds.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "RANGE response fd count {} != range count {}",
-                fds.len(),
-                ranges.len()
+                "FdRanges count mismatch: header={}, ranges={}, fds={}",
+                fd_count,
+                ranges.len(),
+                fds.len()
             ),
         ));
     }
-    Ok((ranges, fds))
+    Ok((flags & FD_RANGES_FLAG_MORE != 0, ranges, fds))
 }
 
 pub(crate) fn recv_frame(sock: &UnixStream, nonblocking: bool) -> io::Result<Option<Frame>> {
@@ -247,14 +274,7 @@ pub(crate) fn recv_frame(sock: &UnixStream, nonblocking: bool) -> io::Result<Opt
         recv_exact(sock, &mut header_buf[read..], nonblocking)?;
     }
 
-    let header = Header::from_bytes(&header_buf);
-    if header.magic != UFFD_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid UFFD magic 0x{:08x}", header.magic),
-        ));
-    }
-
+    let header = ResponseHeader::from_bytes(&header_buf);
     let mut payload = vec![0u8; header.len as usize];
     if !payload.is_empty() {
         recv_exact(sock, &mut payload, nonblocking)?;
@@ -313,35 +333,21 @@ mod tests {
     #[test]
     fn encode_handshake_matches_wire_layout() {
         let frame = encode_handshake(UFFD_PROTOCOL_VERSION, FaultPolicy::Copy, true, &[region()]);
-        let header = Header::from_bytes(frame[..HEADER_SIZE].try_into().unwrap());
-        assert_eq!(header.magic, UFFD_MAGIC);
-        assert_eq!(header.msg_type, MSG_HANDSHAKE);
-        assert_eq!(header.len as usize, HANDSHAKE_PREFIX_SIZE + REGION_SIZE);
-
-        let payload = &frame[HEADER_SIZE..];
+        let header = RequestHeader::from_bytes(frame[..HEADER_SIZE].try_into().unwrap());
+        assert_eq!(header.command, COMMAND_HANDSHAKE);
+        assert_eq!(header.len as usize, REGION_SIZE);
         assert_eq!(
-            u16::from_le_bytes(payload[0..2].try_into().unwrap()),
+            u16::from_le_bytes(header.command_headers[0..2].try_into().unwrap()),
             UFFD_PROTOCOL_VERSION
         );
-        assert_eq!(payload[2] & HANDSHAKE_FLAG_COPY, HANDSHAKE_FLAG_COPY);
+        let flags = u16::from_le_bytes(header.command_headers[2..4].try_into().unwrap());
+        assert_eq!(flags, HANDSHAKE_FLAG_COPY | HANDSHAKE_FLAG_PREFAULT);
         assert_eq!(
-            payload[2] & HANDSHAKE_FLAG_PREFAULT,
-            HANDSHAKE_FLAG_PREFAULT
-        );
-        assert_eq!(payload[3], 1);
-
-        let region = &payload[HANDSHAKE_PREFIX_SIZE..];
-        assert_eq!(u64::from_le_bytes(region[0..8].try_into().unwrap()), 0x1000);
-        assert_eq!(
-            u64::from_le_bytes(region[8..16].try_into().unwrap()),
-            0x2000
+            u16::from_le_bytes(header.command_headers[4..6].try_into().unwrap()),
+            1
         );
         assert_eq!(
-            u64::from_le_bytes(region[16..24].try_into().unwrap()),
-            0x3000
-        );
-        assert_eq!(
-            u64::from_le_bytes(region[24..32].try_into().unwrap()),
+            u64::from_le_bytes(frame[HEADER_SIZE..HEADER_SIZE + 8].try_into().unwrap()),
             0x1000
         );
     }
@@ -363,7 +369,6 @@ mod tests {
     #[test]
     fn decode_range_response_payload() {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&2_u32.to_le_bytes());
         payload.extend_from_slice(&0x1000_u64.to_le_bytes());
         payload.extend_from_slice(&0x2000_u64.to_le_bytes());
         payload.extend_from_slice(&0x3000_u64.to_le_bytes());

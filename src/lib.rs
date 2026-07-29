@@ -38,7 +38,8 @@ pub mod uffd;
 pub use block::{DirectBlock, UffdBlock};
 pub use protocol::{
     decode_range_response, decode_stat_response, encode_fetch_request, encode_handshake,
-    encode_probe_request, encode_stat_request, BlobRange, FaultPolicy, Header, StatResponse,
-    VmaRegion, MSG_FETCH_REQUEST, MSG_HANDSHAKE, MSG_PROBE_REQUEST, MSG_RANGE_RESPONSE,
-    MSG_STAT_REQUEST, MSG_STAT_RESPONSE, RANGE_RESPONSE_FLAG_NEXT, UFFD_PROTOCOL_VERSION,
+    encode_probe_request, encode_stat_request, BlobRange, FaultPolicy, RequestHeader,
+    ResponseHeader, StatResponse, VmaRegion, COMMAND_FETCH, COMMAND_HANDSHAKE, COMMAND_PROBE,
+    COMMAND_STAT, FD_RANGES_FLAG_MORE, REPLY_FD_RANGES, REPLY_LEGACY, REPLY_STAT, STATUS_ERROR,
+    STATUS_OK, UFFD_PROTOCOL_VERSION,
 };

@@ -15,7 +15,7 @@ use sendfd::SendWithFd;
 use crate::protocol::{
     decode_stat_response, encode_fetch_request, encode_handshake, encode_probe_request,
     encode_stat_request, recv_frame, recv_range_response, BlobRange, FaultPolicy, StatResponse,
-    VmaRegion, MSG_STAT_RESPONSE, RANGE_RESPONSE_FLAG_NEXT, UFFD_PROTOCOL_VERSION,
+    VmaRegion, REPLY_STAT, STATUS_OK, UFFD_PROTOCOL_VERSION,
 };
 use crate::uffd;
 
@@ -101,7 +101,7 @@ impl UffdBlock {
         let Some((header, payload, fds)) = recv_frame(&self.sock, true)? else {
             return Ok(false);
         };
-        let (ranges, fds) = recv_range_response(header, payload, fds)?;
+        let (_, ranges, fds) = recv_range_response(header, payload, fds)?;
 
         self.zerocopy_ranges(&ranges, &fds)?;
         Ok(true)
@@ -304,8 +304,7 @@ impl DirectBlock {
             let (header, payload, fds) = recv_frame(&self.sock, false)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::WouldBlock, "RANGE_RESPONSE is not available")
             })?;
-            let has_next = header.flags & RANGE_RESPONSE_FLAG_NEXT != 0;
-            let (ranges, fds) = recv_range_response(header, payload, fds)?;
+            let (has_next, ranges, fds) = recv_range_response(header, payload, fds)?;
             f(ranges, fds)?;
             if !has_next {
                 break;
@@ -325,10 +324,13 @@ fn stat(sock: &UnixStream, nonblocking: bool) -> io::Result<StatResponse> {
             "STAT response is not available",
         ));
     };
-    if header.msg_type != MSG_STAT_RESPONSE {
+    if header.status != STATUS_OK || header.reply_type != REPLY_STAT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected UFFD response type 0x{:04x}", header.msg_type),
+            format!(
+                "unexpected Stat response status={} type=0x{:04x}",
+                header.status, header.reply_type
+            ),
         ));
     }
     if !fds.is_empty() {
@@ -345,8 +347,8 @@ fn stat(sock: &UnixStream, nonblocking: bool) -> io::Result<StatResponse> {
 mod tests {
     use super::*;
     use crate::protocol::{
-        Header, HEADER_SIZE, MSG_HANDSHAKE, MSG_RANGE_RESPONSE, RANGE_RESPONSE_FLAG_NEXT,
-        RANGE_SIZE, REGION_SIZE,
+        RequestHeader, ResponseHeader, COMMAND_HANDSHAKE, COMMAND_PROBE, COMMAND_STAT,
+        FD_RANGES_FLAG_MORE, HEADER_SIZE, RANGE_SIZE, REGION_SIZE, REPLY_FD_RANGES,
     };
     use sendfd::{RecvWithFd, SendWithFd};
     use std::fs::{self, File};
@@ -390,13 +392,12 @@ mod tests {
         blob_offset: u64,
         len: u64,
     ) {
-        let mut header = Header::new(MSG_RANGE_RESPONSE, (4 + RANGE_SIZE) as u32);
-        if next {
-            header.flags |= RANGE_RESPONSE_FLAG_NEXT;
-        }
-        let mut msg = Vec::with_capacity(HEADER_SIZE + 4 + RANGE_SIZE);
+        let flags = if next { FD_RANGES_FLAG_MORE } else { 0 };
+        let mut header = ResponseHeader::new(STATUS_OK, REPLY_FD_RANGES, RANGE_SIZE as u64);
+        header.reply_headers[0..2].copy_from_slice(&flags.to_le_bytes());
+        header.reply_headers[2..4].copy_from_slice(&1_u16.to_le_bytes());
+        let mut msg = Vec::with_capacity(HEADER_SIZE + RANGE_SIZE);
         msg.extend_from_slice(&header.to_bytes());
-        msg.extend_from_slice(&1_u32.to_le_bytes());
         msg.extend_from_slice(&device_offset.to_le_bytes());
         msg.extend_from_slice(&blob_offset.to_le_bytes());
         msg.extend_from_slice(&len.to_le_bytes());
@@ -416,7 +417,7 @@ mod tests {
             .handshake(owned_dev_null(), vec![region()], FaultPolicy::Copy, true)
             .unwrap();
 
-        let mut buf = vec![0u8; HEADER_SIZE + 4 + REGION_SIZE];
+        let mut buf = vec![0u8; HEADER_SIZE + REGION_SIZE];
         let mut fds = [0; 1];
         let (read, fd_count) = stream.recv_with_fd(&mut buf, &mut fds).unwrap();
         if read < buf.len() {
@@ -428,19 +429,20 @@ mod tests {
             libc::close(fds[0]);
         }
 
-        let header = Header::from_bytes(buf[..HEADER_SIZE].try_into().unwrap());
-        assert_eq!(header.msg_type, MSG_HANDSHAKE);
-        assert_eq!(header.len as usize, 4 + REGION_SIZE);
+        let header = RequestHeader::from_bytes(buf[..HEADER_SIZE].try_into().unwrap());
+        assert_eq!(header.command, COMMAND_HANDSHAKE);
+        assert_eq!(header.len as usize, REGION_SIZE);
         assert_eq!(
-            u16::from_le_bytes(buf[HEADER_SIZE..HEADER_SIZE + 2].try_into().unwrap()),
+            u16::from_le_bytes(header.command_headers[0..2].try_into().unwrap()),
             UFFD_PROTOCOL_VERSION
         );
+        let flags = u16::from_le_bytes(header.command_headers[2..4].try_into().unwrap());
         assert_eq!(
-            buf[HEADER_SIZE + 2] & crate::protocol::HANDSHAKE_FLAG_COPY,
+            flags & crate::protocol::HANDSHAKE_FLAG_COPY,
             crate::protocol::HANDSHAKE_FLAG_COPY
         );
         assert_eq!(
-            buf[HEADER_SIZE + 2] & crate::protocol::HANDSHAKE_FLAG_PREFAULT,
+            flags & crate::protocol::HANDSHAKE_FLAG_PREFAULT,
             crate::protocol::HANDSHAKE_FLAG_PREFAULT
         );
 
@@ -458,8 +460,8 @@ mod tests {
             let mut req = [0u8; HEADER_SIZE];
             let mut reader = &stream;
             reader.read_exact(&mut req).unwrap();
-            let header = Header::from_bytes(&req);
-            assert_eq!(header.msg_type, crate::protocol::MSG_PROBE_REQUEST);
+            let header = RequestHeader::from_bytes(&req);
+            assert_eq!(header.command, COMMAND_PROBE);
 
             send_range_response(&stream, true, 0x1000, 0x2000, 0x3000);
             send_range_response(&stream, false, 0x4000, 0x5000, 0x6000);
@@ -478,5 +480,27 @@ mod tests {
 
         assert_eq!(batches, vec![0x1000, 0x4000]);
         fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn stat_accepts_extended_reply_headers() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_thread = thread::spawn(move || {
+            let mut request = [0u8; HEADER_SIZE];
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(RequestHeader::from_bytes(&request).command, COMMAND_STAT);
+
+            let mut header = ResponseHeader::new(STATUS_OK, REPLY_STAT, 16);
+            header.reply_headers = [1, 2, 3, 4];
+            server.write_all(&header.to_bytes()).unwrap();
+            server.write_all(&0x10_0000_u64.to_le_bytes()).unwrap();
+            server.write_all(&4096_u32.to_le_bytes()).unwrap();
+            server.write_all(&0_u32.to_le_bytes()).unwrap();
+        });
+
+        let response = stat(&client, false).unwrap();
+        server_thread.join().unwrap();
+        assert_eq!(response.size, 0x10_0000);
+        assert_eq!(response.block_size, 4096);
     }
 }
