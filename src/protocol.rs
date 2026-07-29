@@ -17,6 +17,7 @@ pub const COMMAND_HANDSHAKE: u16 = 0x0a;
 pub const COMMAND_STAT: u16 = 0x0b;
 pub const COMMAND_FETCH: u16 = 0x0c;
 pub const COMMAND_PROBE: u16 = 0x0d;
+pub const COMMAND_FETCH_LEGACY: u16 = 0x0e;
 
 pub const STATUS_OK: u16 = 1;
 pub const STATUS_ERROR: u16 = 2;
@@ -192,7 +193,15 @@ pub fn decode_stat_response(payload: &[u8]) -> Option<StatResponse> {
 }
 
 pub fn encode_fetch_request(offset: u64, len: u64) -> Vec<u8> {
-    let header = RequestHeader::new(COMMAND_FETCH, FETCH_REQUEST_SIZE as u64);
+    encode_range_request(COMMAND_FETCH, offset, len)
+}
+
+pub fn encode_fetch_legacy_request(offset: u64, len: u64) -> Vec<u8> {
+    encode_range_request(COMMAND_FETCH_LEGACY, offset, len)
+}
+
+fn encode_range_request(command: u16, offset: u64, len: u64) -> Vec<u8> {
+    let header = RequestHeader::new(command, FETCH_REQUEST_SIZE as u64);
     let mut buf = Vec::with_capacity(HEADER_SIZE + FETCH_REQUEST_SIZE);
     buf.extend_from_slice(&header.to_bytes());
     buf.extend_from_slice(&offset.to_le_bytes());
@@ -251,7 +260,53 @@ pub(crate) fn recv_range_response(
     Ok((flags & FD_RANGES_FLAG_MORE != 0, ranges, fds))
 }
 
+pub(crate) fn recv_legacy_response(sock: &UnixStream, buffer: &mut [u8]) -> io::Result<u64> {
+    let (header, fds) = recv_response_header(sock, false)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "FETCH_LEGACY response is not available",
+        )
+    })?;
+    if header.status != STATUS_OK {
+        return Err(io::Error::other("on-demand block server returned an error"));
+    }
+    if header.reply_type != REPLY_LEGACY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected reply type 0x{:04x}", header.reply_type),
+        ));
+    }
+    if !fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "FETCH_LEGACY response must not carry file descriptors",
+        ));
+    }
+    if header.len > buffer.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "FETCH_LEGACY response does not fit in buffer",
+        ));
+    }
+    recv_exact(sock, &mut buffer[..header.len as usize], false)?;
+    Ok(header.len)
+}
+
 pub(crate) fn recv_frame(sock: &UnixStream, nonblocking: bool) -> io::Result<Option<Frame>> {
+    let Some((header, fds)) = recv_response_header(sock, nonblocking)? else {
+        return Ok(None);
+    };
+    let mut payload = vec![0u8; header.len as usize];
+    if !payload.is_empty() {
+        recv_exact(sock, &mut payload, nonblocking)?;
+    }
+    Ok(Some((header, payload, fds)))
+}
+
+pub(crate) fn recv_response_header(
+    sock: &UnixStream,
+    nonblocking: bool,
+) -> io::Result<Option<(ResponseHeader, Vec<OwnedFd>)>> {
     let mut header_buf = [0u8; HEADER_SIZE];
     let mut raw_fds = [0; MAX_RECV_FDS];
     let (read, fd_count) = match sock.recv_with_fd(&mut header_buf, &mut raw_fds) {
@@ -274,12 +329,7 @@ pub(crate) fn recv_frame(sock: &UnixStream, nonblocking: bool) -> io::Result<Opt
         recv_exact(sock, &mut header_buf[read..], nonblocking)?;
     }
 
-    let header = ResponseHeader::from_bytes(&header_buf);
-    let mut payload = vec![0u8; header.len as usize];
-    if !payload.is_empty() {
-        recv_exact(sock, &mut payload, nonblocking)?;
-    }
-    Ok(Some((header, payload, fds)))
+    Ok(Some((ResponseHeader::from_bytes(&header_buf), fds)))
 }
 
 fn recv_exact(sock: &UnixStream, buf: &mut [u8], nonblocking: bool) -> io::Result<()> {

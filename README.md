@@ -3,7 +3,7 @@
 `ondemand-block` provides lightweight Rust client helpers for an external
 on-demand block service.
 
-The protocol uses Unix sockets and SCM_RIGHTS to return fd-backed ranges. It is
+The protocol uses Unix sockets to return fd-backed ranges or inline data. It is
 intended for VMMs, userfaultfd handlers, and block backends that want to fetch
 or map data lazily from an external process.
 
@@ -12,8 +12,9 @@ or map data lazily from an external process.
 - `UffdBlock`: sends a userfaultfd to the service and lets the service resolve
   page faults. In zerocopy mode, the client handles range responses by mapping
   returned fds into the registered VMA.
-- `DirectBlock`: does not transfer a userfaultfd. The caller requests ranges
-  with `fetch` or `probe` and consumes returned fds directly.
+- `DirectBlock`: does not transfer a userfaultfd. The caller can consume
+  fd-backed ranges with `fetch` or `probe`, or fetch inline data with
+  `fetch_legacy`.
 
 ## Usage
 
@@ -78,6 +79,18 @@ block.fetch_each(offset, len, |ranges, fds| {
 
 `probe_each()` has the same batching behavior as `fetch_each()`, but only
 returns ranges that are already locally available.
+
+For a service that returns inline data or prepares an existing shared backing:
+
+```rust,ignore
+let mut data = vec![0; len as usize];
+let received = block.fetch_legacy(offset, len, &mut data)?;
+if received == 0 {
+    consume_shared_backing(offset, len)?;
+} else {
+    consume_inline(&data[..received as usize])?;
+}
+```
 
 ## Status
 

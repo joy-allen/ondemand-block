@@ -11,7 +11,7 @@
 //! It provides two client-side entry points:
 //!
 //! - [`UffdBlock`] for service-managed userfaultfd page faults.
-//! - [`DirectBlock`] for callers that fetch or probe fd-backed ranges directly.
+//! - [`DirectBlock`] for callers that fetch fd-backed ranges or inline data.
 //!
 //! # Usage
 //!
@@ -29,7 +29,8 @@
 //! 1. Create a [`DirectBlock`] with the service Unix socket path.
 //! 2. Call [`DirectBlock::stat`] to query the block device size.
 //! 3. Call [`DirectBlock::fetch_each`] or [`DirectBlock::probe_each`] to
-//!    receive fd-backed ranges and consume each response batch.
+//!    receive fd-backed ranges, or [`DirectBlock::fetch_legacy`] to read inline
+//!    data into a caller-provided buffer.
 
 mod block;
 mod protocol;
@@ -37,9 +38,9 @@ pub mod uffd;
 
 pub use block::{DirectBlock, UffdBlock};
 pub use protocol::{
-    decode_range_response, decode_stat_response, encode_fetch_request, encode_handshake,
-    encode_probe_request, encode_stat_request, BlobRange, FaultPolicy, RequestHeader,
-    ResponseHeader, StatResponse, VmaRegion, COMMAND_FETCH, COMMAND_HANDSHAKE, COMMAND_PROBE,
-    COMMAND_STAT, FD_RANGES_FLAG_MORE, REPLY_FD_RANGES, REPLY_LEGACY, REPLY_STAT, STATUS_ERROR,
-    STATUS_OK, UFFD_PROTOCOL_VERSION,
+    decode_range_response, decode_stat_response, encode_fetch_legacy_request, encode_fetch_request,
+    encode_handshake, encode_probe_request, encode_stat_request, BlobRange, FaultPolicy,
+    RequestHeader, ResponseHeader, StatResponse, VmaRegion, COMMAND_FETCH, COMMAND_FETCH_LEGACY,
+    COMMAND_HANDSHAKE, COMMAND_PROBE, COMMAND_STAT, FD_RANGES_FLAG_MORE, REPLY_FD_RANGES,
+    REPLY_LEGACY, REPLY_STAT, STATUS_ERROR, STATUS_OK, UFFD_PROTOCOL_VERSION,
 };

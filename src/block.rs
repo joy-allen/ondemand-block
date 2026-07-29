@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use sendfd::SendWithFd;
 
 use crate::protocol::{
-    decode_stat_response, encode_fetch_request, encode_handshake, encode_probe_request,
-    encode_stat_request, recv_frame, recv_range_response, BlobRange, FaultPolicy, StatResponse,
-    VmaRegion, REPLY_STAT, STATUS_OK, UFFD_PROTOCOL_VERSION,
+    decode_stat_response, encode_fetch_legacy_request, encode_fetch_request, encode_handshake,
+    encode_probe_request, encode_stat_request, recv_frame, recv_legacy_response,
+    recv_range_response, BlobRange, FaultPolicy, StatResponse, VmaRegion, REPLY_STAT, STATUS_OK,
+    UFFD_PROTOCOL_VERSION,
 };
 use crate::uffd;
 
@@ -258,6 +259,17 @@ impl DirectBlock {
         Ok((all_ranges, all_fds))
     }
 
+    /// Fetch data using the legacy response format.
+    ///
+    /// A return value of zero means the server prepared an existing shared
+    /// backing. Otherwise the return value is the number of bytes written to
+    /// `buffer`.
+    pub fn fetch_legacy(&self, offset: u64, len: u64, buffer: &mut [u8]) -> io::Result<u64> {
+        let mut sock = &self.sock;
+        sock.write_all(&encode_fetch_legacy_request(offset, len))?;
+        recv_legacy_response(&self.sock, buffer)
+    }
+
     /// Fetch ranges and process each RANGE_RESPONSE batch as it arrives.
     pub fn fetch_each<F>(&self, offset: u64, len: u64, mut f: F) -> io::Result<()>
     where
@@ -347,8 +359,9 @@ fn stat(sock: &UnixStream, nonblocking: bool) -> io::Result<StatResponse> {
 mod tests {
     use super::*;
     use crate::protocol::{
-        RequestHeader, ResponseHeader, COMMAND_HANDSHAKE, COMMAND_PROBE, COMMAND_STAT,
-        FD_RANGES_FLAG_MORE, HEADER_SIZE, RANGE_SIZE, REGION_SIZE, REPLY_FD_RANGES,
+        RequestHeader, ResponseHeader, COMMAND_FETCH_LEGACY, COMMAND_HANDSHAKE, COMMAND_PROBE,
+        COMMAND_STAT, FD_RANGES_FLAG_MORE, FETCH_REQUEST_SIZE, HEADER_SIZE, RANGE_SIZE,
+        REGION_SIZE, REPLY_FD_RANGES, REPLY_LEGACY, STATUS_ERROR,
     };
     use sendfd::{RecvWithFd, SendWithFd};
     use std::fs::{self, File};
@@ -502,5 +515,48 @@ mod tests {
         server_thread.join().unwrap();
         assert_eq!(response.size, 0x10_0000);
         assert_eq!(response.block_size, 4096);
+    }
+
+    #[test]
+    fn fetch_legacy_handles_inline_shared_and_error_responses() {
+        let path = sock_path("fetch-legacy");
+        let listener = UnixListener::bind(&path).unwrap();
+        let block = DirectBlock::new(&path).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+
+        let server = thread::spawn(move || {
+            for response in [
+                ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 4),
+                ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0),
+                ResponseHeader::new(STATUS_ERROR, REPLY_LEGACY, 0),
+            ] {
+                let mut request = [0u8; HEADER_SIZE + FETCH_REQUEST_SIZE];
+                stream.read_exact(&mut request).unwrap();
+                let header = RequestHeader::from_bytes(request[..HEADER_SIZE].try_into().unwrap());
+                assert_eq!(header.command, COMMAND_FETCH_LEGACY);
+                assert_eq!(
+                    u64::from_le_bytes(request[HEADER_SIZE..HEADER_SIZE + 8].try_into().unwrap()),
+                    0x1000
+                );
+                assert_eq!(
+                    u64::from_le_bytes(request[HEADER_SIZE + 8..].try_into().unwrap()),
+                    4
+                );
+
+                stream.write_all(&response.to_bytes()).unwrap();
+                if response.len != 0 {
+                    stream.write_all(&[1, 2, 3, 4]).unwrap();
+                }
+            }
+        });
+
+        let mut buffer = [0u8; 4];
+        assert_eq!(block.fetch_legacy(0x1000, 4, &mut buffer).unwrap(), 4);
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(block.fetch_legacy(0x1000, 4, &mut buffer).unwrap(), 0);
+        assert!(block.fetch_legacy(0x1000, 4, &mut buffer).is_err());
+
+        server.join().unwrap();
+        fs::remove_file(path).ok();
     }
 }

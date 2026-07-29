@@ -30,6 +30,7 @@ any order.
 | `0x0b` | `Stat` |
 | `0x0c` | `Fetch` |
 | `0x0d` | `Probe` |
+| `0x0e` | `FetchLegacy` |
 
 | Value | Reply type |
 |---:|---|
@@ -115,6 +116,22 @@ one or more `FdRanges` responses.
 The Probe request has zeroed command headers, no payload, and no FDs. It
 returns ranges already available locally without fetching missing data. An
 empty `FdRanges` result is valid.
+
+## FetchLegacy
+
+FetchLegacy uses the same 16-byte payload as Fetch and returns one Legacy
+response. An empty successful response means the data is ready in an existing
+shared backing.
+
+## Legacy
+
+Legacy responses have zeroed reply headers and carry no FDs.
+
+| Response | Meaning |
+|---|---|
+| `Ok`, non-empty payload | Inline data |
+| `Ok`, empty payload | Success without inline data |
+| `Error`, empty payload | Request failed |
 
 ## FdRanges
 
