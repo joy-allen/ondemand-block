@@ -4,16 +4,14 @@
 
 //! Small libc-based userfaultfd helpers for client-side setup.
 
+use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 #[cfg(target_env = "musl")]
 type IoctlRequest = libc::c_int;
 #[cfg(not(target_env = "musl"))]
 type IoctlRequest = libc::c_ulong;
-
-#[cfg(target_arch = "x86_64")]
-const SYS_USERFAULTFD: libc::c_long = 323;
 
 pub const UFFD_USER_MODE_ONLY: i32 = 1;
 
@@ -31,6 +29,7 @@ pub const UFFD_FEATURE_THREAD_ID: u64 = 1 << 8;
 pub const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
 pub const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 
+const USERFAULTFD_IOC_NEW: u64 = 0x0000_aa00;
 const UFFDIO_API: u64 = 0xc018aa3f;
 const UFFDIO_REGISTER: u64 = 0xc020aa00;
 const UFFDIO_WAKE: u64 = 0x8010aa02;
@@ -65,29 +64,46 @@ struct UffdioCopy {
     copy: i64,
 }
 
-pub fn create(flags: i32, features: u64) -> io::Result<RawFd> {
-    #[cfg(not(target_arch = "x86_64"))]
-    compile_error!("ondemand-block currently defines userfaultfd syscall number for x86_64 only");
-
-    let fd = unsafe { libc::syscall(SYS_USERFAULTFD, flags) } as RawFd;
+fn try_dev_userfaultfd(flags: i32) -> io::Result<OwnedFd> {
+    let dev = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/userfaultfd")?;
+    // SAFETY: USERFAULTFD_IOC_NEW on a valid /dev/userfaultfd descriptor
+    // returns a new userfaultfd.
+    let fd = unsafe { libc::ioctl(dev.as_raw_fd(), USERFAULTFD_IOC_NEW as IoctlRequest, flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: the ioctl returned a new owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub fn create(flags: i32, features: u64) -> io::Result<RawFd> {
+    let fd = match try_dev_userfaultfd(flags) {
+        Ok(fd) => fd,
+        Err(_) => {
+            // SAFETY: userfaultfd accepts the caller-supplied creation flags.
+            let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the syscall returned a new owned descriptor.
+            unsafe { OwnedFd::from_raw_fd(fd as RawFd) }
+        }
+    };
 
     let mut api = UffdioApi {
         api: UFFD_API,
         features,
         ioctls: 0,
     };
-    if unsafe { libc::ioctl(fd, UFFDIO_API as IoctlRequest, &mut api) } < 0 {
-        let err = io::Error::last_os_error();
-        unsafe {
-            libc::close(fd);
-        }
-        return Err(err);
+    // SAFETY: api is a valid uffdio_api structure and fd is a userfaultfd.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_API as IoctlRequest, &mut api) } < 0 {
+        return Err(io::Error::last_os_error());
     }
 
-    Ok(fd)
+    Ok(fd.into_raw_fd())
 }
 
 pub fn register(uffd_fd: RawFd, addr: u64, len: u64) -> io::Result<()> {
@@ -96,6 +112,8 @@ pub fn register(uffd_fd: RawFd, addr: u64, len: u64) -> io::Result<()> {
         mode: UFFDIO_REGISTER_MODE_MISSING,
         ioctls: 0,
     };
+    // SAFETY: arg is a valid uffdio_register structure and fd is a
+    // userfaultfd.
     if unsafe { libc::ioctl(uffd_fd, UFFDIO_REGISTER as IoctlRequest, &mut arg) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -104,6 +122,7 @@ pub fn register(uffd_fd: RawFd, addr: u64, len: u64) -> io::Result<()> {
 
 pub fn wake(uffd_fd: RawFd, addr: u64, len: u64) -> io::Result<()> {
     let mut arg = UffdioRange { start: addr, len };
+    // SAFETY: arg is a valid uffdio_range structure and fd is a userfaultfd.
     if unsafe { libc::ioctl(uffd_fd, UFFDIO_WAKE as IoctlRequest, &mut arg) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -118,6 +137,7 @@ pub fn copy(uffd_fd: RawFd, dst: u64, src: u64, len: u64) -> io::Result<()> {
         mode: 0,
         copy: 0,
     };
+    // SAFETY: arg is a valid uffdio_copy structure and fd is a userfaultfd.
     if unsafe { libc::ioctl(uffd_fd, UFFDIO_COPY as IoctlRequest, &mut arg) } < 0 {
         return Err(io::Error::last_os_error());
     }
