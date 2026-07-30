@@ -31,6 +31,8 @@ any order.
 | `0x0c` | `Fetch` |
 | `0x0d` | `Probe` |
 | `0x0e` | `FetchLegacy` |
+| `0x0f` | `AddRegion` |
+| `0x10` | `RemoveRegion` |
 
 | Value | Reply type |
 |---:|---|
@@ -57,30 +59,94 @@ corresponds to the range at the same index.
 |---:|---:|---|
 | 0 | 2 | `command = Handshake` |
 | 2 | 2 | `version: u16` |
-| 4 | 2 | `flags: u16` |
+| 4 | 1 | `flags: u8` |
+| 5 | 1 | `uffd_modes: u8` |
 | 6 | 2 | `region_count: u16` |
-| 8 | 8 | `length = region_count * 40` |
+| 8 | 8 | `length = region_count * 48` |
 
 | Flag bit | Name | Meaning |
 |---:|---|---|
-| 0 | `COPY` | Server resolves faults through UFFD ioctls |
+| 0 | `MANAGED` | Server handles UFFD faults directly |
 | 1 | `PREFAULT` | Server may proactively prepare ranges |
-| 2–15 | Reserved | Zero |
+| 2 | `ACK_REQUIRED` | Server returns an empty Legacy response |
+| 3 | `BACKING_FDS` | The request carries one backing FD per region |
+| 4–7 | Reserved | Zero |
 
-Each 40-byte payload entry describes one registered region.
+| UFFD mode bit | Name | Meaning |
+|---:|---|---|
+| 0 | `MISSING` | Regions are registered in UFFD missing mode |
+| 1 | `WP` | Regions are registered in UFFD write-protect mode |
+| 2 | `WP_ASYNC` | UFFD write protection operates asynchronously |
+| 3–7 | Reserved | Zero |
+
+`uffd_modes` describes the effective UFFD configuration established by the
+client. It does not negotiate Linux UFFD features. `WP_ASYNC` is used with
+`WP`.
+
+Each 48-byte payload entry describes one registered region.
 
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 8 | `host_addr: u64` |
 | 8 | 8 | `length: u64` |
 | 16 | 8 | `device_offset: u64` |
-| 24 | 8 | `page_size: u64` |
+| 24 | 8 | `fault_size: u64` |
 | 32 | 4 | `prot: i32` |
 | 36 | 4 | `flags: i32` |
+| 40 | 8 | `backing_offset: u64` |
 
-The request carries exactly one userfaultfd. A successful handshake requires
-no response. The server closes the socket on failure. When `COPY` is clear,
-the server sends asynchronous `FdRanges` responses.
+The first attached FD is the userfaultfd. When `BACKING_FDS` is set, it is
+followed by `region_count` backing FDs. Backing FD `i` corresponds to region
+`i`, even when multiple regions use the same underlying file.
+
+`backing_offset` is the start of the region in its corresponding backing FD.
+For an address in the client VMA, the file offset is:
+
+| Value | Calculation |
+|---|---|
+| Backing file offset | `backing_offset + address - host_addr` |
+
+`backing_offset` is ignored when `BACKING_FDS` is clear.
+
+When `ACK_REQUIRED` is clear, a successful handshake has no response and the
+server closes the socket on failure. When it is set, the server returns an
+empty Legacy `Ok` after it has accepted the FDs and is ready to handle the
+session. It returns an empty Legacy `Error`, or closes the socket, on failure.
+The acknowledgement precedes any asynchronous `FdRanges` response.
+
+When `MANAGED` is set, the server handles UFFD faults directly; the current
+implementation uses `UFFDIO_COPY`. When it is clear, the server sends
+asynchronous `FdRanges` responses for customized client processing; the
+current client maps those ranges to provide a zero-copy path.
+
+## AddRegion
+
+AddRegion has zeroed command headers and one 48-byte Region payload using the
+Handshake layout.
+
+| Session flag | Attached FDs |
+|---|---|
+| `BACKING_FDS` clear | None |
+| `BACKING_FDS` set | One backing FD for the added region |
+
+The region is keyed by `host_addr`. The server returns an empty Legacy `Ok`
+after adding or updating the region. It returns an empty Legacy `Error`, or
+closes the socket, on failure.
+
+## RemoveRegion
+
+RemoveRegion has zeroed command headers, no FDs, and a 16-byte payload.
+
+| Payload offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | `host_addr: u64` |
+| 8 | 8 | `length: u64` |
+
+The server removes the region matching `host_addr` and `length`, and closes its
+backing FD, if any. Partial region removal is not currently supported; the
+length field leaves room for that extension. Removing an unknown region is
+successful, making the request idempotent. The server returns an empty Legacy
+`Ok` on success and an empty Legacy `Error`, or closes the socket, on failure.
 
 ## Stat
 

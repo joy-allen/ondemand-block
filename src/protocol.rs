@@ -18,6 +18,8 @@ pub const COMMAND_STAT: u16 = 0x0b;
 pub const COMMAND_FETCH: u16 = 0x0c;
 pub const COMMAND_PROBE: u16 = 0x0d;
 pub const COMMAND_FETCH_LEGACY: u16 = 0x0e;
+pub const COMMAND_ADD_REGION: u16 = 0x0f;
+pub const COMMAND_REMOVE_REGION: u16 = 0x10;
 
 pub const STATUS_OK: u16 = 1;
 pub const STATUS_ERROR: u16 = 2;
@@ -28,11 +30,18 @@ pub const REPLY_STAT: u16 = 2;
 
 pub const FD_RANGES_FLAG_MORE: u16 = 1 << 0;
 
-pub const HANDSHAKE_FLAG_COPY: u16 = 1 << 0;
-pub const HANDSHAKE_FLAG_PREFAULT: u16 = 1 << 1;
+pub const HANDSHAKE_FLAG_MANAGED: u8 = 1 << 0;
+pub const HANDSHAKE_FLAG_PREFAULT: u8 = 1 << 1;
+pub const HANDSHAKE_FLAG_ACK_REQUIRED: u8 = 1 << 2;
+pub const HANDSHAKE_FLAG_BACKING_FDS: u8 = 1 << 3;
+
+pub const UFFD_MODE_MISSING: u8 = 1 << 0;
+pub const UFFD_MODE_WP: u8 = 1 << 1;
+pub const UFFD_MODE_WP_ASYNC: u8 = 1 << 2;
 
 pub const HEADER_SIZE: usize = 16;
-pub const REGION_SIZE: usize = 40;
+pub const REGION_SIZE: usize = 48;
+pub const REMOVE_REGION_SIZE: usize = 2 * size_of::<u64>();
 pub const RANGE_SIZE: usize = 24;
 pub const FETCH_REQUEST_SIZE: usize = 16;
 pub const STAT_RESPONSE_SIZE: usize = size_of::<u64>() + 2 * size_of::<u32>();
@@ -40,15 +49,7 @@ pub const STAT_RESPONSE_SIZE: usize = size_of::<u64>() + 2 * size_of::<u32>();
 const MAX_RECV_FDS: usize = 64;
 
 pub(crate) type Frame = (ResponseHeader, Vec<u8>, Vec<OwnedFd>);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FaultPolicy {
-    #[default]
-    Zerocopy = 0,
-    Copy = 1,
-}
-
+pub(crate) type RangeResponse = (bool, Vec<BlobRange>, Vec<OwnedFd>);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmaRegion {
@@ -58,6 +59,7 @@ pub struct VmaRegion {
     pub fault_size: u64,
     pub prot: i32,
     pub flags: i32,
+    pub backing_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,37 +146,48 @@ impl ResponseHeader {
     }
 }
 
-pub fn encode_handshake(
-    ver: u16,
-    policy: FaultPolicy,
-    enable_prefault: bool,
-    regions: &[VmaRegion],
-) -> Vec<u8> {
+pub fn encode_handshake(ver: u16, flags: u8, uffd_modes: u8, regions: &[VmaRegion]) -> Vec<u8> {
     let region_count = regions.len() as u16;
     let payload_len = regions.len() * REGION_SIZE;
     let mut header = RequestHeader::new(COMMAND_HANDSHAKE, payload_len as u64);
-    let mut flags = 0u16;
-    if policy == FaultPolicy::Copy {
-        flags |= HANDSHAKE_FLAG_COPY;
-    }
-    if enable_prefault {
-        flags |= HANDSHAKE_FLAG_PREFAULT;
-    }
     header.command_headers[0..2].copy_from_slice(&ver.to_le_bytes());
-    header.command_headers[2..4].copy_from_slice(&flags.to_le_bytes());
+    header.command_headers[2] = flags;
+    header.command_headers[3] = uffd_modes;
     header.command_headers[4..6].copy_from_slice(&region_count.to_le_bytes());
 
     let mut buf = Vec::with_capacity(HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header.to_bytes());
     for r in regions {
-        buf.extend_from_slice(&r.virt_addr.to_le_bytes());
-        buf.extend_from_slice(&r.size.to_le_bytes());
-        buf.extend_from_slice(&r.offset.to_le_bytes());
-        buf.extend_from_slice(&r.fault_size.to_le_bytes());
-        buf.extend_from_slice(&r.prot.to_le_bytes());
-        buf.extend_from_slice(&r.flags.to_le_bytes());
+        encode_region(&mut buf, r);
     }
     buf
+}
+
+pub fn encode_add_region(region: &VmaRegion) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_SIZE + REGION_SIZE);
+    buf.extend_from_slice(&RequestHeader::new(COMMAND_ADD_REGION, REGION_SIZE as u64).to_bytes());
+    encode_region(&mut buf, region);
+    buf
+}
+
+pub fn encode_remove_region(host_addr: u64, len: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_SIZE + REMOVE_REGION_SIZE);
+    buf.extend_from_slice(
+        &RequestHeader::new(COMMAND_REMOVE_REGION, REMOVE_REGION_SIZE as u64).to_bytes(),
+    );
+    buf.extend_from_slice(&host_addr.to_le_bytes());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf
+}
+
+fn encode_region(buf: &mut Vec<u8>, region: &VmaRegion) {
+    buf.extend_from_slice(&region.virt_addr.to_le_bytes());
+    buf.extend_from_slice(&region.size.to_le_bytes());
+    buf.extend_from_slice(&region.offset.to_le_bytes());
+    buf.extend_from_slice(&region.fault_size.to_le_bytes());
+    buf.extend_from_slice(&region.prot.to_le_bytes());
+    buf.extend_from_slice(&region.flags.to_le_bytes());
+    buf.extend_from_slice(&region.backing_offset.to_le_bytes());
 }
 
 pub fn encode_stat_request() -> Vec<u8> {
@@ -228,7 +241,7 @@ pub fn decode_range_response(payload: &[u8]) -> Option<Vec<BlobRange>> {
     Some(ranges)
 }
 
-pub(crate) fn recv_range_response(
+fn decode_range_response_frame(
     header: ResponseHeader,
     payload: Vec<u8>,
     fds: Vec<OwnedFd>,
@@ -258,6 +271,16 @@ pub(crate) fn recv_range_response(
         ));
     }
     Ok((flags & FD_RANGES_FLAG_MORE != 0, ranges, fds))
+}
+
+pub(crate) fn recv_range_response(
+    sock: &UnixStream,
+    nonblocking: bool,
+) -> io::Result<Option<RangeResponse>> {
+    let Some((header, payload, fds)) = recv_frame(sock, nonblocking)? else {
+        return Ok(None);
+    };
+    decode_range_response_frame(header, payload, fds).map(Some)
 }
 
 pub(crate) fn recv_legacy_response(sock: &UnixStream, buffer: &mut [u8]) -> io::Result<u64> {
@@ -377,12 +400,18 @@ mod tests {
             fault_size: 0x1000,
             prot: libc::PROT_READ,
             flags: libc::MAP_PRIVATE | libc::MAP_FIXED,
+            backing_offset: 0x4000,
         }
     }
 
     #[test]
     fn encode_handshake_matches_wire_layout() {
-        let frame = encode_handshake(UFFD_PROTOCOL_VERSION, FaultPolicy::Copy, true, &[region()]);
+        let flags = HANDSHAKE_FLAG_MANAGED
+            | HANDSHAKE_FLAG_PREFAULT
+            | HANDSHAKE_FLAG_ACK_REQUIRED
+            | HANDSHAKE_FLAG_BACKING_FDS;
+        let modes = UFFD_MODE_MISSING | UFFD_MODE_WP | UFFD_MODE_WP_ASYNC;
+        let frame = encode_handshake(UFFD_PROTOCOL_VERSION, flags, modes, &[region()]);
         let header = RequestHeader::from_bytes(frame[..HEADER_SIZE].try_into().unwrap());
         assert_eq!(header.command, COMMAND_HANDSHAKE);
         assert_eq!(header.len as usize, REGION_SIZE);
@@ -390,8 +419,8 @@ mod tests {
             u16::from_le_bytes(header.command_headers[0..2].try_into().unwrap()),
             UFFD_PROTOCOL_VERSION
         );
-        let flags = u16::from_le_bytes(header.command_headers[2..4].try_into().unwrap());
-        assert_eq!(flags, HANDSHAKE_FLAG_COPY | HANDSHAKE_FLAG_PREFAULT);
+        assert_eq!(header.command_headers[2], flags);
+        assert_eq!(header.command_headers[3], modes);
         assert_eq!(
             u16::from_le_bytes(header.command_headers[4..6].try_into().unwrap()),
             1
@@ -399,6 +428,36 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(frame[HEADER_SIZE..HEADER_SIZE + 8].try_into().unwrap()),
             0x1000
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                frame[HEADER_SIZE + 40..HEADER_SIZE + 48]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x4000
+        );
+    }
+
+    #[test]
+    fn encode_region_update_requests_match_wire_layout() {
+        let add = encode_add_region(&region());
+        let add_header = RequestHeader::from_bytes(add[..HEADER_SIZE].try_into().unwrap());
+        assert_eq!(add_header.command, COMMAND_ADD_REGION);
+        assert_eq!(add_header.len as usize, REGION_SIZE);
+        assert_eq!(add.len(), HEADER_SIZE + REGION_SIZE);
+
+        let remove = encode_remove_region(0x1234_0000, 0x2000);
+        let remove_header = RequestHeader::from_bytes(remove[..HEADER_SIZE].try_into().unwrap());
+        assert_eq!(remove_header.command, COMMAND_REMOVE_REGION);
+        assert_eq!(remove_header.len as usize, REMOVE_REGION_SIZE);
+        assert_eq!(
+            u64::from_le_bytes(remove[HEADER_SIZE..HEADER_SIZE + 8].try_into().unwrap()),
+            0x1234_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(remove[HEADER_SIZE + 8..].try_into().unwrap()),
+            0x2000
         );
     }
 

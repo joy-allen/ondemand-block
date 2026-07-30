@@ -13,25 +13,27 @@ use std::path::{Path, PathBuf};
 use sendfd::SendWithFd;
 
 use crate::protocol::{
-    decode_stat_response, encode_fetch_legacy_request, encode_fetch_request, encode_handshake,
-    encode_probe_request, encode_stat_request, recv_frame, recv_legacy_response,
-    recv_range_response, BlobRange, FaultPolicy, StatResponse, VmaRegion, REPLY_STAT, STATUS_OK,
-    UFFD_PROTOCOL_VERSION,
+    decode_stat_response, encode_add_region, encode_fetch_legacy_request, encode_fetch_request,
+    encode_handshake, encode_probe_request, encode_remove_region, encode_stat_request, recv_frame,
+    recv_legacy_response, recv_range_response, BlobRange, StatResponse, VmaRegion,
+    HANDSHAKE_FLAG_ACK_REQUIRED, HANDSHAKE_FLAG_BACKING_FDS, HANDSHAKE_FLAG_MANAGED, REPLY_STAT,
+    STATUS_OK, UFFD_PROTOCOL_VERSION,
 };
 use crate::uffd;
 
-/// UFFD-backed client for service-managed page fault resolution.
+/// UFFD-backed client for external-service-assisted page fault resolution.
 ///
-/// The client sends the userfaultfd and VMA layout to the service. In
-/// [`FaultPolicy::Copy`] mode, the service resolves faults directly with
-/// UFFDIO_COPY. In [`FaultPolicy::Zerocopy`] mode, the client handles
-/// RANGE_RESPONSE messages by mapping returned file ranges over the faulting VMA
-/// and waking the blocked faulting thread.
+/// The client sends the userfaultfd and VMA layout to the service. With
+/// [`HANDSHAKE_FLAG_MANAGED`], the service handles faults directly; the current
+/// implementation uses UFFDIO_COPY. Otherwise the client handles
+/// RANGE_RESPONSE messages; the current implementation maps returned file
+/// ranges over the faulting VMA and wakes the blocked faulting thread.
 pub struct UffdBlock {
     sock_path: PathBuf,
     sock: UnixStream,
     uffd: Option<OwnedFd>,
     regions: Vec<VmaRegion>,
+    handshake_flags: Option<u8>,
 }
 
 impl fmt::Debug for UffdBlock {
@@ -41,6 +43,7 @@ impl fmt::Debug for UffdBlock {
             .field("sock_fd", &self.sock.as_raw_fd())
             .field("uffd_fd", &self.uffd.as_ref().map(|fd| fd.as_raw_fd()))
             .field("regions", &self.regions)
+            .field("handshake_flags", &self.handshake_flags)
             .finish()
     }
 }
@@ -57,13 +60,14 @@ impl UffdBlock {
             sock,
             uffd: None,
             regions: Vec::new(),
+            handshake_flags: None,
         })
     }
 
     /// Query the flattened device size and block size from the service.
     ///
     /// Call this before adding [`UffdBlock::sock_fd`] to epoll or otherwise
-    /// listening for zerocopy RANGE_RESPONSE events.
+    /// listening for customized RANGE_RESPONSE events.
     pub fn stat(&self) -> io::Result<StatResponse> {
         stat(&self.sock, true)
     }
@@ -71,41 +75,158 @@ impl UffdBlock {
     /// Perform the binary protocol handshake with the UFFD service.
     ///
     /// The `uffd` fd is passed with SCM_RIGHTS. `regions` describes how the
-    /// flattened backend address space maps onto the client's VMAs. `policy`
-    /// chooses copy or zerocopy fault handling, and `prefault` asks the service
-    /// to send already-ready ranges during handshake when supported.
+    /// flattened backend address space maps onto the client's VMAs. `flags`
+    /// controls session behavior and `uffd_modes` describes the effective UFFD
+    /// configuration.
+    ///
+    /// `backing_fds` contains one FD per region when
+    /// [`HANDSHAKE_FLAG_BACKING_FDS`] is set, and is empty otherwise. The FDs
+    /// are borrowed for the transfer and remain owned by the caller.
     pub fn handshake(
         &mut self,
         uffd: OwnedFd,
         regions: Vec<VmaRegion>,
-        policy: FaultPolicy,
-        prefault: bool,
+        flags: u8,
+        uffd_modes: u8,
+        backing_fds: &[RawFd],
     ) -> io::Result<()> {
-        let request = encode_handshake(UFFD_PROTOCOL_VERSION, policy, prefault, &regions);
-        self.sock.send_with_fd(&request, &[uffd.as_raw_fd()])?;
-        self.sock.set_nonblocking(true)?;
+        let has_backing_fds = flags & HANDSHAKE_FLAG_BACKING_FDS != 0;
+        let invalid_backing_fds = if has_backing_fds {
+            backing_fds.len() != regions.len()
+        } else {
+            !backing_fds.is_empty()
+        };
+        if invalid_backing_fds {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backing FDs do not match handshake flags and regions",
+            ));
+        }
+
+        let request = encode_handshake(UFFD_PROTOCOL_VERSION, flags, uffd_modes, &regions);
+        let mut fds = Vec::with_capacity(1 + backing_fds.len());
+        fds.push(uffd.as_raw_fd());
+        fds.extend_from_slice(backing_fds);
+        self.sock.send_with_fd(&request, &fds)?;
+
+        if flags & HANDSHAKE_FLAG_ACK_REQUIRED != 0 {
+            recv_legacy_response(&self.sock, &mut [])?;
+        }
+
+        self.sock
+            .set_nonblocking(flags & HANDSHAKE_FLAG_MANAGED == 0)?;
         self.uffd = Some(uffd);
         self.regions = regions;
+        self.handshake_flags = Some(flags);
         Ok(())
     }
 
-    /// Handle one RANGE_RESPONSE by mmapping returned fds in a zero-copy manner.
+    /// Handle one RANGE_RESPONSE frame with a caller-provided strategy.
     ///
-    /// This is only needed for [`FaultPolicy::Zerocopy`]. In
-    /// [`FaultPolicy::Copy`] mode, the service resolves faults with
-    /// UFFDIO_COPY and does not send RANGE_RESPONSE messages to the client.
+    /// This is only available when [`HANDSHAKE_FLAG_MANAGED`] is clear. In
+    /// managed mode, the service currently resolves faults with UFFDIO_COPY
+    /// and does not send RANGE_RESPONSE messages to the client.
+    ///
+    /// The handler receives the frame's `MORE` state, ranges, and attached FDs.
+    /// It may retain the FDs by taking ownership of them.
     ///
     /// Returns `Ok(false)` when the socket is non-blocking and no response is
-    /// currently available. Returns `Ok(true)` after a response has been
-    /// received, mapped into the registered VMA, and woken via UFFDIO_WAKE.
-    pub fn handle_response(&self) -> io::Result<bool> {
-        let Some((header, payload, fds)) = recv_frame(&self.sock, true)? else {
+    /// currently available. Returns `Ok(true)` after the handler accepts one
+    /// response frame.
+    pub fn handle_response<F>(&self, handler: F) -> io::Result<bool>
+    where
+        F: FnOnce(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
+    {
+        if self
+            .handshake_flags
+            .is_none_or(|flags| flags & HANDSHAKE_FLAG_MANAGED != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "asynchronous responses require customized mode",
+            ));
+        }
+        let Some((has_next, ranges, fds)) = recv_range_response(&self.sock, true)? else {
             return Ok(false);
         };
-        let (_, ranges, fds) = recv_range_response(header, payload, fds)?;
-
-        self.zerocopy_ranges(&ranges, &fds)?;
+        handler(has_next, ranges, fds)?;
         Ok(true)
+    }
+
+    /// Handle one RANGE_RESPONSE with the default zero-copy strategy.
+    ///
+    /// Returned file ranges are mapped over the registered VMA and the
+    /// corresponding UFFD range is woken. This is the recommended handler for
+    /// customized clients that can use fd-backed mappings.
+    pub fn handle_response_zerocopy(&self) -> io::Result<bool> {
+        self.handle_response(|_, ranges, fds| self.zerocopy_ranges(&ranges, &fds))
+    }
+
+    /// Add or update a region.
+    ///
+    /// This is available only for a synchronous managed session.
+    pub fn add_region(&mut self, region: VmaRegion, backing_fd: Option<RawFd>) -> io::Result<()> {
+        if self
+            .handshake_flags
+            .is_none_or(|flags| flags & HANDSHAKE_FLAG_MANAGED == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "AddRegion requires managed mode",
+            ));
+        }
+        let backing_fds = self
+            .handshake_flags
+            .is_some_and(|flags| flags & HANDSHAKE_FLAG_BACKING_FDS != 0);
+        if backing_fds != backing_fd.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backing FD does not match the handshake",
+            ));
+        }
+
+        let request = encode_add_region(&region);
+        if let Some(fd) = backing_fd {
+            self.sock.send_with_fd(&request, &[fd])?;
+        } else {
+            let mut sock = &self.sock;
+            sock.write_all(&request)?;
+        }
+        recv_legacy_response(&self.sock, &mut [])?;
+
+        if let Some(existing) = self
+            .regions
+            .iter_mut()
+            .find(|existing| existing.virt_addr == region.virt_addr)
+        {
+            *existing = region;
+        } else {
+            self.regions.push(region);
+        }
+        Ok(())
+    }
+
+    /// Remove a region.
+    ///
+    /// This is available only for a synchronous managed session. `host_addr`
+    /// and `len` identify one complete registered region; partial removal is
+    /// not currently supported.
+    pub fn remove_region(&mut self, host_addr: u64, len: u64) -> io::Result<()> {
+        if self
+            .handshake_flags
+            .is_none_or(|flags| flags & HANDSHAKE_FLAG_MANAGED == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RemoveRegion requires managed mode",
+            ));
+        }
+        let mut sock = &self.sock;
+        sock.write_all(&encode_remove_region(host_addr, len))?;
+        recv_legacy_response(&self.sock, &mut [])?;
+        self.regions
+            .retain(|region| region.virt_addr != host_addr || region.size != len);
+        Ok(())
     }
 
     pub fn sock_fd(&self) -> RawFd {
@@ -251,7 +372,7 @@ impl DirectBlock {
     pub fn fetch(&self, offset: u64, len: u64) -> io::Result<(Vec<BlobRange>, Vec<OwnedFd>)> {
         let mut all_ranges = Vec::new();
         let mut all_fds = Vec::new();
-        self.fetch_each(offset, len, |mut ranges, fds| {
+        self.fetch_each(offset, len, |_, mut ranges, fds| {
             all_ranges.append(&mut ranges);
             all_fds.extend(fds);
             Ok(())
@@ -273,7 +394,7 @@ impl DirectBlock {
     /// Fetch ranges and process each RANGE_RESPONSE batch as it arrives.
     pub fn fetch_each<F>(&self, offset: u64, len: u64, mut f: F) -> io::Result<()>
     where
-        F: FnMut(Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
+        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
     {
         let mut sock = &self.sock;
         sock.write_all(&encode_fetch_request(offset, len))?;
@@ -286,7 +407,7 @@ impl DirectBlock {
     pub fn probe(&self) -> io::Result<(Vec<BlobRange>, Vec<OwnedFd>)> {
         let mut all_ranges = Vec::new();
         let mut all_fds = Vec::new();
-        self.probe_each(|mut ranges, fds| {
+        self.probe_each(|_, mut ranges, fds| {
             all_ranges.append(&mut ranges);
             all_fds.extend(fds);
             Ok(())
@@ -297,7 +418,7 @@ impl DirectBlock {
     /// Probe ready ranges and process each RANGE_RESPONSE batch as it arrives.
     pub fn probe_each<F>(&self, mut f: F) -> io::Result<()>
     where
-        F: FnMut(Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
+        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
     {
         let mut sock = &self.sock;
         sock.write_all(&encode_probe_request())?;
@@ -310,19 +431,18 @@ impl DirectBlock {
 
     fn recv_range_responses_each<F>(&self, f: &mut F) -> io::Result<()>
     where
-        F: FnMut(Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
+        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
     {
         loop {
-            let (header, payload, fds) = recv_frame(&self.sock, false)?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::WouldBlock, "RANGE_RESPONSE is not available")
-            })?;
-            let (has_next, ranges, fds) = recv_range_response(header, payload, fds)?;
-            f(ranges, fds)?;
+            let (has_next, ranges, fds) =
+                recv_range_response(&self.sock, false)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "RANGE_RESPONSE is not available")
+                })?;
+            f(has_next, ranges, fds)?;
             if !has_next {
-                break;
+                return Ok(());
             }
         }
-        Ok(())
     }
 }
 
@@ -360,8 +480,9 @@ mod tests {
     use super::*;
     use crate::protocol::{
         RequestHeader, ResponseHeader, COMMAND_FETCH_LEGACY, COMMAND_HANDSHAKE, COMMAND_PROBE,
-        COMMAND_STAT, FD_RANGES_FLAG_MORE, FETCH_REQUEST_SIZE, HEADER_SIZE, RANGE_SIZE,
-        REGION_SIZE, REPLY_FD_RANGES, REPLY_LEGACY, STATUS_ERROR,
+        COMMAND_STAT, FD_RANGES_FLAG_MORE, FETCH_REQUEST_SIZE, HANDSHAKE_FLAG_PREFAULT,
+        HEADER_SIZE, RANGE_SIZE, REGION_SIZE, REPLY_FD_RANGES, REPLY_LEGACY, STATUS_ERROR,
+        UFFD_MODE_MISSING,
     };
     use sendfd::{RecvWithFd, SendWithFd};
     use std::fs::{self, File};
@@ -390,6 +511,7 @@ mod tests {
             fault_size: 0x1000,
             prot: libc::PROT_READ,
             flags: libc::MAP_PRIVATE | libc::MAP_FIXED,
+            backing_offset: 0x4000,
         }
     }
 
@@ -427,7 +549,13 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
 
         block
-            .handshake(owned_dev_null(), vec![region()], FaultPolicy::Copy, true)
+            .handshake(
+                owned_dev_null(),
+                vec![region()],
+                HANDSHAKE_FLAG_MANAGED | HANDSHAKE_FLAG_PREFAULT,
+                UFFD_MODE_MISSING,
+                &[],
+            )
             .unwrap();
 
         let mut buf = vec![0u8; HEADER_SIZE + REGION_SIZE];
@@ -449,15 +577,172 @@ mod tests {
             u16::from_le_bytes(header.command_headers[0..2].try_into().unwrap()),
             UFFD_PROTOCOL_VERSION
         );
-        let flags = u16::from_le_bytes(header.command_headers[2..4].try_into().unwrap());
+        let flags = header.command_headers[2];
         assert_eq!(
-            flags & crate::protocol::HANDSHAKE_FLAG_COPY,
-            crate::protocol::HANDSHAKE_FLAG_COPY
+            flags & crate::protocol::HANDSHAKE_FLAG_MANAGED,
+            crate::protocol::HANDSHAKE_FLAG_MANAGED
         );
         assert_eq!(
             flags & crate::protocol::HANDSHAKE_FLAG_PREFAULT,
             crate::protocol::HANDSHAKE_FLAG_PREFAULT
         );
+        assert_eq!(header.command_headers[3], UFFD_MODE_MISSING);
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn uffd_block_handshake_supports_ack_modes_and_backing_fds() {
+        let path = sock_path("handshake-config");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut block = UffdBlock::new(&path).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+
+        let server = thread::spawn(move || {
+            let mut buf = vec![0u8; HEADER_SIZE + REGION_SIZE];
+            let mut fds = [0; 2];
+            let (read, fd_count) = stream.recv_with_fd(&mut buf, &mut fds).unwrap();
+            if read < buf.len() {
+                stream.read_exact(&mut buf[read..]).unwrap();
+            }
+            assert_eq!(fd_count, 2);
+            for fd in &fds {
+                unsafe {
+                    libc::close(*fd);
+                }
+            }
+
+            let header = RequestHeader::from_bytes(buf[..HEADER_SIZE].try_into().unwrap());
+            let flags = header.command_headers[2];
+            assert_ne!(flags & HANDSHAKE_FLAG_ACK_REQUIRED, 0);
+            assert_ne!(flags & HANDSHAKE_FLAG_BACKING_FDS, 0);
+            assert_eq!(
+                header.command_headers[3],
+                UFFD_MODE_MISSING
+                    | crate::protocol::UFFD_MODE_WP
+                    | crate::protocol::UFFD_MODE_WP_ASYNC
+            );
+
+            stream
+                .write_all(&ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0).to_bytes())
+                .unwrap();
+        });
+
+        let backing = owned_dev_null();
+        block
+            .handshake(
+                owned_dev_null(),
+                vec![region()],
+                HANDSHAKE_FLAG_MANAGED | HANDSHAKE_FLAG_ACK_REQUIRED | HANDSHAKE_FLAG_BACKING_FDS,
+                UFFD_MODE_MISSING
+                    | crate::protocol::UFFD_MODE_WP
+                    | crate::protocol::UFFD_MODE_WP_ASYNC,
+                &[backing.as_raw_fd()],
+            )
+            .unwrap();
+
+        server.join().unwrap();
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn uffd_block_updates_regions_in_copy_mode() {
+        let path = sock_path("region-updates");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut block = UffdBlock::new(&path).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+
+        let server = thread::spawn(move || {
+            let mut handshake = vec![0u8; HEADER_SIZE + REGION_SIZE];
+            let mut fds = [0; 1];
+            let (read, fd_count) = stream.recv_with_fd(&mut handshake, &mut fds).unwrap();
+            if read < handshake.len() {
+                stream.read_exact(&mut handshake[read..]).unwrap();
+            }
+            assert_eq!(fd_count, 1);
+            unsafe {
+                libc::close(fds[0]);
+            }
+            stream
+                .write_all(&ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0).to_bytes())
+                .unwrap();
+
+            let mut add = vec![0u8; HEADER_SIZE + REGION_SIZE];
+            stream.read_exact(&mut add).unwrap();
+            assert_eq!(
+                RequestHeader::from_bytes(add[..HEADER_SIZE].try_into().unwrap()).command,
+                crate::protocol::COMMAND_ADD_REGION
+            );
+            stream
+                .write_all(&ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0).to_bytes())
+                .unwrap();
+
+            let mut remove = vec![0u8; HEADER_SIZE + crate::protocol::REMOVE_REGION_SIZE];
+            stream.read_exact(&mut remove).unwrap();
+            assert_eq!(
+                RequestHeader::from_bytes(remove[..HEADER_SIZE].try_into().unwrap()).command,
+                crate::protocol::COMMAND_REMOVE_REGION
+            );
+            stream
+                .write_all(&ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0).to_bytes())
+                .unwrap();
+        });
+
+        block
+            .handshake(
+                owned_dev_null(),
+                vec![region()],
+                HANDSHAKE_FLAG_MANAGED | HANDSHAKE_FLAG_ACK_REQUIRED,
+                UFFD_MODE_MISSING,
+                &[],
+            )
+            .unwrap();
+
+        let mut added = region();
+        added.virt_addr = 0x8000;
+        block.add_region(added, None).unwrap();
+        block.remove_region(added.virt_addr, added.size).unwrap();
+        assert!(!block
+            .regions
+            .iter()
+            .any(|region| { region.virt_addr == added.virt_addr && region.size == added.size }));
+
+        server.join().unwrap();
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn uffd_block_dispatches_customized_response_handler() {
+        let path = sock_path("customized-handler");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut block = UffdBlock::new(&path).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+
+        block
+            .handshake(owned_dev_null(), vec![region()], 0, UFFD_MODE_MISSING, &[])
+            .unwrap();
+
+        let mut handshake = vec![0u8; HEADER_SIZE + REGION_SIZE];
+        let mut fds = [0; 1];
+        let (read, fd_count) = stream.recv_with_fd(&mut handshake, &mut fds).unwrap();
+        if read < handshake.len() {
+            let mut reader = &stream;
+            reader.read_exact(&mut handshake[read..]).unwrap();
+        }
+        assert_eq!(fd_count, 1);
+        unsafe {
+            libc::close(fds[0]);
+        }
+
+        send_range_response(&stream, true, 0x1000, 0x2000, 0x3000);
+        let mut handled = None;
+        assert!(block
+            .handle_response(|has_next, ranges, fds| {
+                handled = Some((has_next, ranges[0].device_offset, fds.len()));
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(handled, Some((true, 0x1000, 1)));
 
         fs::remove_file(path).ok();
     }
@@ -482,16 +767,16 @@ mod tests {
 
         let mut batches = Vec::new();
         block
-            .probe_each(|ranges, fds| {
+            .probe_each(|has_next, ranges, fds| {
                 assert_eq!(ranges.len(), 1);
                 assert_eq!(fds.len(), 1);
-                batches.push(ranges[0].device_offset);
+                batches.push((has_next, ranges[0].device_offset));
                 Ok(())
             })
             .unwrap();
         server.join().unwrap();
 
-        assert_eq!(batches, vec![0x1000, 0x4000]);
+        assert_eq!(batches, vec![(true, 0x1000), (false, 0x4000)]);
         fs::remove_file(path).ok();
     }
 

@@ -15,14 +15,15 @@
 //!
 //! # Usage
 //!
-//! For service-managed page faults:
+//! For UFFD-backed page faults:
 //!
 //! 1. Create an [`UffdBlock`] with the service Unix socket path.
 //! 2. Create a userfaultfd and register the guest memory VMAs.
-//! 3. Call [`UffdBlock::handshake`] with the userfaultfd, VMA regions, fault
-//!    policy, and prefault option.
-//! 4. In zerocopy mode, poll [`UffdBlock::sock_fd`] and call
-//!    [`UffdBlock::handle_response`] when the socket becomes readable.
+//! 3. Call [`UffdBlock::handshake`] with the userfaultfd, VMA regions,
+//!    handshake flags, effective UFFD modes, and optional backing FDs.
+//! 4. In customized mode, poll [`UffdBlock::sock_fd`] and call
+//!    [`UffdBlock::handle_response`] with a custom handler, or use
+//!    [`UffdBlock::handle_response_zerocopy`].
 //!
 //! For caller-managed reads:
 //!
@@ -38,9 +39,12 @@ pub mod uffd;
 
 pub use block::{DirectBlock, UffdBlock};
 pub use protocol::{
-    decode_range_response, decode_stat_response, encode_fetch_legacy_request, encode_fetch_request,
-    encode_handshake, encode_probe_request, encode_stat_request, BlobRange, FaultPolicy,
-    RequestHeader, ResponseHeader, StatResponse, VmaRegion, COMMAND_FETCH, COMMAND_FETCH_LEGACY,
-    COMMAND_HANDSHAKE, COMMAND_PROBE, COMMAND_STAT, FD_RANGES_FLAG_MORE, REPLY_FD_RANGES,
-    REPLY_LEGACY, REPLY_STAT, STATUS_ERROR, STATUS_OK, UFFD_PROTOCOL_VERSION,
+    decode_range_response, decode_stat_response, encode_add_region, encode_fetch_legacy_request,
+    encode_fetch_request, encode_handshake, encode_probe_request, encode_remove_region,
+    encode_stat_request, BlobRange, RequestHeader, ResponseHeader, StatResponse, VmaRegion,
+    COMMAND_ADD_REGION, COMMAND_FETCH, COMMAND_FETCH_LEGACY, COMMAND_HANDSHAKE, COMMAND_PROBE,
+    COMMAND_REMOVE_REGION, COMMAND_STAT, FD_RANGES_FLAG_MORE, HANDSHAKE_FLAG_ACK_REQUIRED,
+    HANDSHAKE_FLAG_BACKING_FDS, HANDSHAKE_FLAG_MANAGED, HANDSHAKE_FLAG_PREFAULT, REPLY_FD_RANGES,
+    REPLY_LEGACY, REPLY_STAT, STATUS_ERROR, STATUS_OK, UFFD_MODE_MISSING, UFFD_MODE_WP,
+    UFFD_MODE_WP_ASYNC, UFFD_PROTOCOL_VERSION,
 };
