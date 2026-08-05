@@ -13,11 +13,9 @@ use std::path::{Path, PathBuf};
 use sendfd::SendWithFd;
 
 use crate::protocol::{
-    decode_stat_response, encode_add_region, encode_fetch_legacy_request, encode_fetch_request,
-    encode_handshake, encode_probe_request, encode_remove_region, encode_stat_request, recv_frame,
-    recv_legacy_response, recv_range_response, BlobRange, StatResponse, VmaRegion,
-    HANDSHAKE_FLAG_ACK_REQUIRED, HANDSHAKE_FLAG_BACKING_FDS, HANDSHAKE_FLAG_MANAGED, REPLY_STAT,
-    STATUS_OK, UFFD_PROTOCOL_VERSION,
+    encode_add_region, encode_handshake, encode_remove_region, recv_legacy_response,
+    recv_range_response, BlobRange, VmaRegion, HANDSHAKE_FLAG_ACK_REQUIRED,
+    HANDSHAKE_FLAG_BACKING_FDS, HANDSHAKE_FLAG_MANAGED, UFFD_PROTOCOL_VERSION,
 };
 use crate::uffd;
 
@@ -62,14 +60,6 @@ impl UffdBlock {
             regions: Vec::new(),
             handshake_flags: None,
         })
-    }
-
-    /// Query the flattened device size and block size from the service.
-    ///
-    /// Call this before adding [`UffdBlock::sock_fd`] to epoll or otherwise
-    /// listening for customized RANGE_RESPONSE events.
-    pub fn stat(&self) -> io::Result<StatResponse> {
-        stat(&self.sock, true)
     }
 
     /// Perform the binary protocol handshake with the UFFD service.
@@ -334,155 +324,13 @@ impl UffdBlock {
     }
 }
 
-/// Direct on-demand block client for callers that resolve reads themselves.
-///
-/// This mode does not transfer a userfaultfd to the service. It is useful when
-/// the caller listens to userfaultfd events itself, or when there is no
-/// userfaultfd at all, such as a virtio-blk backend serving device requests.
-pub struct DirectBlock {
-    sock_path: PathBuf,
-    sock: UnixStream,
-}
-
-impl fmt::Debug for DirectBlock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DirectBlock")
-            .field("sock_path", &self.sock_path)
-            .field("sock_fd", &self.sock.as_raw_fd())
-            .finish()
-    }
-}
-
-impl DirectBlock {
-    /// Create a new DirectBlock and connect to the service at `sock_path`.
-    pub fn new(sock_path: impl AsRef<Path>) -> io::Result<Self> {
-        let sock_path = sock_path.as_ref().to_path_buf();
-        let sock = UnixStream::connect(&sock_path)?;
-        Ok(Self { sock_path, sock })
-    }
-
-    /// Query the flattened device size and block size from the service.
-    pub fn stat(&self) -> io::Result<StatResponse> {
-        stat(&self.sock, false)
-    }
-
-    /// Fetch the file ranges that back `[offset, offset + len)`.
-    ///
-    /// The returned fds correspond one-to-one with the returned ranges.
-    pub fn fetch(&self, offset: u64, len: u64) -> io::Result<(Vec<BlobRange>, Vec<OwnedFd>)> {
-        let mut all_ranges = Vec::new();
-        let mut all_fds = Vec::new();
-        self.fetch_each(offset, len, |_, mut ranges, fds| {
-            all_ranges.append(&mut ranges);
-            all_fds.extend(fds);
-            Ok(())
-        })?;
-        Ok((all_ranges, all_fds))
-    }
-
-    /// Fetch data using the legacy response format.
-    ///
-    /// A return value of zero means the server prepared an existing shared
-    /// backing. Otherwise the return value is the number of bytes written to
-    /// `buffer`.
-    pub fn fetch_legacy(&self, offset: u64, len: u64, buffer: &mut [u8]) -> io::Result<u64> {
-        let mut sock = &self.sock;
-        sock.write_all(&encode_fetch_legacy_request(offset, len))?;
-        recv_legacy_response(&self.sock, buffer)
-    }
-
-    /// Fetch ranges and process each RANGE_RESPONSE batch as it arrives.
-    pub fn fetch_each<F>(&self, offset: u64, len: u64, mut f: F) -> io::Result<()>
-    where
-        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
-    {
-        let mut sock = &self.sock;
-        sock.write_all(&encode_fetch_request(offset, len))?;
-        self.recv_range_responses_each(&mut f)
-    }
-
-    /// Probe file ranges that are already locally available.
-    ///
-    /// The returned fds correspond one-to-one with the returned ranges.
-    pub fn probe(&self) -> io::Result<(Vec<BlobRange>, Vec<OwnedFd>)> {
-        let mut all_ranges = Vec::new();
-        let mut all_fds = Vec::new();
-        self.probe_each(|_, mut ranges, fds| {
-            all_ranges.append(&mut ranges);
-            all_fds.extend(fds);
-            Ok(())
-        })?;
-        Ok((all_ranges, all_fds))
-    }
-
-    /// Probe ready ranges and process each RANGE_RESPONSE batch as it arrives.
-    pub fn probe_each<F>(&self, mut f: F) -> io::Result<()>
-    where
-        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
-    {
-        let mut sock = &self.sock;
-        sock.write_all(&encode_probe_request())?;
-        self.recv_range_responses_each(&mut f)
-    }
-
-    pub fn sock_fd(&self) -> RawFd {
-        self.sock.as_raw_fd()
-    }
-
-    fn recv_range_responses_each<F>(&self, f: &mut F) -> io::Result<()>
-    where
-        F: FnMut(bool, Vec<BlobRange>, Vec<OwnedFd>) -> io::Result<()>,
-    {
-        loop {
-            let (has_next, ranges, fds) =
-                recv_range_response(&self.sock, false)?.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::WouldBlock, "RANGE_RESPONSE is not available")
-                })?;
-            f(has_next, ranges, fds)?;
-            if !has_next {
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn stat(sock: &UnixStream, nonblocking: bool) -> io::Result<StatResponse> {
-    let mut sock = sock;
-    sock.write_all(&encode_stat_request())?;
-
-    let Some((header, payload, fds)) = recv_frame(sock, nonblocking)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "STAT response is not available",
-        ));
-    };
-    if header.status != STATUS_OK || header.reply_type != REPLY_STAT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unexpected Stat response status={} type=0x{:04x}",
-                header.status, header.reply_type
-            ),
-        ));
-    }
-    if !fds.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "STAT response must not carry file descriptors",
-        ));
-    }
-    decode_stat_response(&payload)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid STAT_RESPONSE"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
-        RequestHeader, ResponseHeader, COMMAND_FETCH_LEGACY, COMMAND_HANDSHAKE, COMMAND_PROBE,
-        COMMAND_STAT, FD_RANGES_FLAG_MORE, FETCH_REQUEST_SIZE, HANDSHAKE_FLAG_PREFAULT,
-        HEADER_SIZE, RANGE_SIZE, REGION_SIZE, REPLY_FD_RANGES, REPLY_LEGACY, STATUS_ERROR,
-        UFFD_MODE_MISSING,
+        RequestHeader, ResponseHeader, COMMAND_HANDSHAKE, FD_RANGES_FLAG_MORE,
+        HANDSHAKE_FLAG_PREFAULT, HEADER_SIZE, RANGE_SIZE, REGION_SIZE, REPLY_FD_RANGES,
+        REPLY_LEGACY, STATUS_OK, UFFD_MODE_MISSING,
     };
     use sendfd::{RecvWithFd, SendWithFd};
     use std::fs::{self, File};
@@ -744,104 +592,6 @@ mod tests {
             .unwrap());
         assert_eq!(handled, Some((true, 0x1000, 1)));
 
-        fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn direct_block_probe_each_streams_range_batches() {
-        let path = sock_path("probe");
-        let listener = UnixListener::bind(&path).unwrap();
-        let block = DirectBlock::new(&path).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-
-        let server = thread::spawn(move || {
-            let mut req = [0u8; HEADER_SIZE];
-            let mut reader = &stream;
-            reader.read_exact(&mut req).unwrap();
-            let header = RequestHeader::from_bytes(&req);
-            assert_eq!(header.command, COMMAND_PROBE);
-
-            send_range_response(&stream, true, 0x1000, 0x2000, 0x3000);
-            send_range_response(&stream, false, 0x4000, 0x5000, 0x6000);
-        });
-
-        let mut batches = Vec::new();
-        block
-            .probe_each(|has_next, ranges, fds| {
-                assert_eq!(ranges.len(), 1);
-                assert_eq!(fds.len(), 1);
-                batches.push((has_next, ranges[0].device_offset));
-                Ok(())
-            })
-            .unwrap();
-        server.join().unwrap();
-
-        assert_eq!(batches, vec![(true, 0x1000), (false, 0x4000)]);
-        fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn stat_accepts_extended_reply_headers() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        let server_thread = thread::spawn(move || {
-            let mut request = [0u8; HEADER_SIZE];
-            server.read_exact(&mut request).unwrap();
-            assert_eq!(RequestHeader::from_bytes(&request).command, COMMAND_STAT);
-
-            let mut header = ResponseHeader::new(STATUS_OK, REPLY_STAT, 16);
-            header.reply_headers = [1, 2, 3, 4];
-            server.write_all(&header.to_bytes()).unwrap();
-            server.write_all(&0x10_0000_u64.to_le_bytes()).unwrap();
-            server.write_all(&4096_u32.to_le_bytes()).unwrap();
-            server.write_all(&0_u32.to_le_bytes()).unwrap();
-        });
-
-        let response = stat(&client, false).unwrap();
-        server_thread.join().unwrap();
-        assert_eq!(response.size, 0x10_0000);
-        assert_eq!(response.block_size, 4096);
-    }
-
-    #[test]
-    fn fetch_legacy_handles_inline_shared_and_error_responses() {
-        let path = sock_path("fetch-legacy");
-        let listener = UnixListener::bind(&path).unwrap();
-        let block = DirectBlock::new(&path).unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
-
-        let server = thread::spawn(move || {
-            for response in [
-                ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 4),
-                ResponseHeader::new(STATUS_OK, REPLY_LEGACY, 0),
-                ResponseHeader::new(STATUS_ERROR, REPLY_LEGACY, 0),
-            ] {
-                let mut request = [0u8; HEADER_SIZE + FETCH_REQUEST_SIZE];
-                stream.read_exact(&mut request).unwrap();
-                let header = RequestHeader::from_bytes(request[..HEADER_SIZE].try_into().unwrap());
-                assert_eq!(header.command, COMMAND_FETCH_LEGACY);
-                assert_eq!(
-                    u64::from_le_bytes(request[HEADER_SIZE..HEADER_SIZE + 8].try_into().unwrap()),
-                    0x1000
-                );
-                assert_eq!(
-                    u64::from_le_bytes(request[HEADER_SIZE + 8..].try_into().unwrap()),
-                    4
-                );
-
-                stream.write_all(&response.to_bytes()).unwrap();
-                if response.len != 0 {
-                    stream.write_all(&[1, 2, 3, 4]).unwrap();
-                }
-            }
-        });
-
-        let mut buffer = [0u8; 4];
-        assert_eq!(block.fetch_legacy(0x1000, 4, &mut buffer).unwrap(), 4);
-        assert_eq!(buffer, [1, 2, 3, 4]);
-        assert_eq!(block.fetch_legacy(0x1000, 4, &mut buffer).unwrap(), 0);
-        assert!(block.fetch_legacy(0x1000, 4, &mut buffer).is_err());
-
-        server.join().unwrap();
         fs::remove_file(path).ok();
     }
 }

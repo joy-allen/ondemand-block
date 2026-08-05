@@ -14,19 +14,14 @@ use sendfd::RecvWithFd;
 pub const UFFD_PROTOCOL_VERSION: u16 = 1;
 
 pub const COMMAND_HANDSHAKE: u16 = 0x0a;
-pub const COMMAND_STAT: u16 = 0x0b;
-pub const COMMAND_FETCH: u16 = 0x0c;
-pub const COMMAND_PROBE: u16 = 0x0d;
-pub const COMMAND_FETCH_LEGACY: u16 = 0x0e;
-pub const COMMAND_ADD_REGION: u16 = 0x0f;
-pub const COMMAND_REMOVE_REGION: u16 = 0x10;
+pub const COMMAND_ADD_REGION: u16 = 0x0b;
+pub const COMMAND_REMOVE_REGION: u16 = 0x0c;
 
 pub const STATUS_OK: u16 = 1;
 pub const STATUS_ERROR: u16 = 2;
 
 pub const REPLY_LEGACY: u16 = 0;
 pub const REPLY_FD_RANGES: u16 = 1;
-pub const REPLY_STAT: u16 = 2;
 
 pub const FD_RANGES_FLAG_MORE: u16 = 1 << 0;
 
@@ -43,8 +38,6 @@ pub const HEADER_SIZE: usize = 16;
 pub const REGION_SIZE: usize = 48;
 pub const REMOVE_REGION_SIZE: usize = 2 * size_of::<u64>();
 pub const RANGE_SIZE: usize = 24;
-pub const FETCH_REQUEST_SIZE: usize = 16;
-pub const STAT_RESPONSE_SIZE: usize = size_of::<u64>() + 2 * size_of::<u32>();
 
 const MAX_RECV_FDS: usize = 64;
 
@@ -67,13 +60,6 @@ pub struct BlobRange {
     pub device_offset: u64,
     pub blob_offset: u64,
     pub len: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatResponse {
-    pub size: u64,
-    pub block_size: u32,
-    pub flags: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,42 +176,6 @@ fn encode_region(buf: &mut Vec<u8>, region: &VmaRegion) {
     buf.extend_from_slice(&region.backing_offset.to_le_bytes());
 }
 
-pub fn encode_stat_request() -> Vec<u8> {
-    RequestHeader::new(COMMAND_STAT, 0).to_bytes().to_vec()
-}
-
-pub fn decode_stat_response(payload: &[u8]) -> Option<StatResponse> {
-    if payload.len() != STAT_RESPONSE_SIZE {
-        return None;
-    }
-    Some(StatResponse {
-        size: u64::from_le_bytes(payload[0..8].try_into().unwrap()),
-        block_size: u32::from_le_bytes(payload[8..12].try_into().unwrap()),
-        flags: u32::from_le_bytes(payload[12..16].try_into().unwrap()),
-    })
-}
-
-pub fn encode_fetch_request(offset: u64, len: u64) -> Vec<u8> {
-    encode_range_request(COMMAND_FETCH, offset, len)
-}
-
-pub fn encode_fetch_legacy_request(offset: u64, len: u64) -> Vec<u8> {
-    encode_range_request(COMMAND_FETCH_LEGACY, offset, len)
-}
-
-fn encode_range_request(command: u16, offset: u64, len: u64) -> Vec<u8> {
-    let header = RequestHeader::new(command, FETCH_REQUEST_SIZE as u64);
-    let mut buf = Vec::with_capacity(HEADER_SIZE + FETCH_REQUEST_SIZE);
-    buf.extend_from_slice(&header.to_bytes());
-    buf.extend_from_slice(&offset.to_le_bytes());
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf
-}
-
-pub fn encode_probe_request() -> Vec<u8> {
-    RequestHeader::new(COMMAND_PROBE, 0).to_bytes().to_vec()
-}
-
 pub fn decode_range_response(payload: &[u8]) -> Option<Vec<BlobRange>> {
     if !payload.len().is_multiple_of(RANGE_SIZE) {
         return None;
@@ -287,7 +237,7 @@ pub(crate) fn recv_legacy_response(sock: &UnixStream, buffer: &mut [u8]) -> io::
     let (header, fds) = recv_response_header(sock, false)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
-            "FETCH_LEGACY response is not available",
+            "Legacy response is not available",
         )
     })?;
     if header.status != STATUS_OK {
@@ -302,13 +252,13 @@ pub(crate) fn recv_legacy_response(sock: &UnixStream, buffer: &mut [u8]) -> io::
     if !fds.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "FETCH_LEGACY response must not carry file descriptors",
+            "Legacy response must not carry file descriptors",
         ));
     }
     if header.len > buffer.len() as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "FETCH_LEGACY response does not fit in buffer",
+            "Legacy response does not fit in buffer",
         ));
     }
     recv_exact(sock, &mut buffer[..header.len as usize], false)?;
@@ -459,20 +409,6 @@ mod tests {
             u64::from_le_bytes(remove[HEADER_SIZE + 8..].try_into().unwrap()),
             0x2000
         );
-    }
-
-    #[test]
-    fn decode_stat_response_payload() {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&0x1234_5678_u64.to_le_bytes());
-        payload.extend_from_slice(&4096_u32.to_le_bytes());
-        payload.extend_from_slice(&7_u32.to_le_bytes());
-
-        let stat = decode_stat_response(&payload).unwrap();
-        assert_eq!(stat.size, 0x1234_5678);
-        assert_eq!(stat.block_size, 4096);
-        assert_eq!(stat.flags, 7);
-        assert!(decode_stat_response(&payload[..payload.len() - 1]).is_none());
     }
 
     #[test]

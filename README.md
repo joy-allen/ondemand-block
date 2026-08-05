@@ -3,19 +3,14 @@
 `ondemand-block` provides lightweight Rust client helpers for an external
 on-demand block service.
 
-The protocol uses Unix sockets to return fd-backed ranges or inline data. It is
-intended for VMMs, userfaultfd handlers, and block backends that want to fetch
-or map data lazily from an external process.
+The protocol uses Unix sockets to transfer a userfaultfd and optionally return
+fd-backed ranges. It is intended for VMMs that delegate userfaultfd handling
+to an external process.
 
-## Client modes
-
-- `UffdBlock`: sends a userfaultfd to the service. In managed mode, the service
-  handles faults directly, currently with UFFDIO_COPY. In customized mode, the
-  client handles range responses, currently by mapping returned fds into the
-  registered VMA for zero-copy access.
-- `DirectBlock`: does not transfer a userfaultfd. The caller can consume
-  fd-backed ranges with `fetch` or `probe`, or fetch inline data with
-  `fetch_legacy`.
+`UffdBlock` sends a userfaultfd to the service. In managed mode, the service
+handles faults directly, currently with UFFDIO_COPY. In customized mode, the
+client handles range responses, currently by mapping returned fds into the
+registered VMA for zero-copy access.
 
 ## Usage
 
@@ -31,10 +26,6 @@ use ondemand_block::{
 };
 
 let mut block = UffdBlock::new("/run/ondemand-block.sock")?;
-
-// Optional: query the flattened block device size before handing the socket to
-// an event loop.
-let stat = block.stat()?;
 
 // Caller-created userfaultfd and registered VMA layout.
 let uffd = create_and_register_userfaultfd(&guest_memory)?;
@@ -97,42 +88,6 @@ Managed sessions can update their registered layout with
 methods wait for a Legacy acknowledgement and are unavailable in customized
 mode, where asynchronous range responses share the socket. The current
 customized handler implements a zero-copy mmap path.
-
-### Caller-managed range fetching
-
-`DirectBlock` is used when the caller wants to resolve reads itself, for example
-from its own userfaultfd handler or from a block device request path.
-
-```rust,ignore
-use ondemand_block::DirectBlock;
-
-let block = DirectBlock::new("/run/ondemand-block.sock")?;
-let stat = block.stat()?;
-
-block.fetch_each(offset, len, |_has_next, ranges, fds| {
-    for (range, fd) in ranges.iter().zip(fds.iter()) {
-        // Read from `fd` at `range.blob_offset`, or mmap the returned fd-backed
-        // range into the caller-managed address space.
-        consume_range(range, fd)?;
-    }
-    Ok(())
-})?;
-```
-
-`probe_each()` has the same batching behavior as `fetch_each()`, but only
-returns ranges that are already locally available.
-
-For a service that returns inline data or prepares an existing shared backing:
-
-```rust,ignore
-let mut data = vec![0; len as usize];
-let received = block.fetch_legacy(offset, len, &mut data)?;
-if received == 0 {
-    consume_shared_backing(offset, len)?;
-} else {
-    consume_inline(&data[..received as usize])?;
-}
-```
 
 ## Status
 

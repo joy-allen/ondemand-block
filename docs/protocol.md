@@ -1,17 +1,15 @@
 # On-demand Block Protocol
 
-The on-demand block protocol lets a client obtain fd-backed ranges from an
-external service. It is designed for block-like address spaces that are
-restored, fetched, or mapped lazily.
+The on-demand block protocol lets an external service resolve page faults for
+a client-managed address space.
 
 The transport is an `AF_UNIX`, `SOCK_STREAM` socket. File descriptors are
 transferred with `SCM_RIGHTS` on the same socket as the binary protocol
 messages. All multi-byte fields are little-endian.
 
-Stateful clients transfer a registered userfaultfd and receive asynchronous
-file-backed ranges. Stateless clients query metadata or explicitly fetch
-ranges. These are client usage models; the server accepts valid requests in
-any order.
+The client transfers a registered userfaultfd and its regions during a
+handshake. The server either handles faults directly or returns asynchronous
+file-backed ranges for client processing.
 
 ## Common headers
 
@@ -27,18 +25,13 @@ any order.
 | Value | Command |
 |---:|---|
 | `0x0a` | `Handshake` |
-| `0x0b` | `Stat` |
-| `0x0c` | `Fetch` |
-| `0x0d` | `Probe` |
-| `0x0e` | `FetchLegacy` |
-| `0x0f` | `AddRegion` |
-| `0x10` | `RemoveRegion` |
+| `0x0b` | `AddRegion` |
+| `0x0c` | `RemoveRegion` |
 
 | Value | Reply type |
 |---:|---|
 | `0` | `Legacy` |
 | `1` | `FdRanges` |
-| `2` | `Stat` |
 
 ## Address model
 
@@ -148,55 +141,14 @@ length field leaves room for that extension. Removing an unknown region is
 successful, making the request idempotent. The server returns an empty Legacy
 `Ok` on success and an empty Legacy `Error`, or closes the socket, on failure.
 
-## Stat
-
-The Stat request has zeroed command headers, no payload, and no FDs.
-
-| Response offset | Size | Field |
-|---:|---:|---|
-| 0 | 2 | `status = Ok` |
-| 2 | 2 | `reply_type = Stat` |
-| 4 | 4 | Reserved, zero |
-| 8 | 8 | `length = 16` |
-
-| Payload offset | Size | Field |
-|---:|---:|---|
-| 0 | 8 | `size: u64` |
-| 8 | 4 | `block_size: u32` |
-| 12 | 4 | `flags: u32` |
-
-## Fetch
-
-The Fetch request has zeroed command headers and a 16-byte payload.
-
-| Payload offset | Size | Field |
-|---:|---:|---|
-| 0 | 8 | `device_offset: u64` |
-| 8 | 8 | `length: u64` |
-
-The server makes the complete requested range locally available and returns
-one or more `FdRanges` responses.
-
-## Probe
-
-The Probe request has zeroed command headers, no payload, and no FDs. It
-returns ranges already available locally without fetching missing data. An
-empty `FdRanges` result is valid.
-
-## FetchLegacy
-
-FetchLegacy uses the same 16-byte payload as Fetch and returns one Legacy
-response. An empty successful response means the data is ready in an existing
-shared backing.
-
 ## Legacy
 
-Legacy responses have zeroed reply headers and carry no FDs.
+Legacy responses acknowledge Handshake, AddRegion, or RemoveRegion. They have
+zeroed reply headers, an empty payload, and no FDs.
 
 | Response | Meaning |
 |---|---|
-| `Ok`, non-empty payload | Inline data |
-| `Ok`, empty payload | Success without inline data |
+| `Ok`, empty payload | Request accepted |
 | `Error`, empty payload | Request failed |
 
 ## FdRanges
@@ -225,16 +177,8 @@ Each 24-byte payload entry corresponds to the FD at the same index.
 The entry count, `fd_count`, and SCM_RIGHTS FD count must match. `MORE=0`
 marks the final batch.
 
-## Errors and client usage
+## Errors
 
-| Field | Stateless error value |
-|---|---|
-| `status` | `Error` |
-| `reply_type` | `Legacy` |
-| `reply_headers` | Zero |
-| `length` | Zero |
-
-The server does not enforce stateful or stateless connection modes. Stat can
-be queried at any time because it has a distinct reply type. Clients should
-not mix asynchronous stateful ranges with Fetch or Probe, or pipeline multiple
-range-returning requests, because `FdRanges` has no request identifier.
+An acknowledged request reports an error with `status = Error`,
+`reply_type = Legacy`, zeroed reply headers, an empty payload, and no FDs. The
+server may instead close the connection.
